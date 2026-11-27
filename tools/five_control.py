@@ -21,7 +21,7 @@ DRAG_VERSION = 0x594c4402
 HISTORY_VERSION = 0x594c4801
 IMPEDANCE_TEST_VERSION = 0x594c5402
 TRAJECTORY_VERSION = 0x594c5302
-MOTION_BUNDLE_VERSION = 0x594c4202
+MOTION_BUNDLE_VERSION = 0x594c4203
 INVALID_ARG = 1
 
 
@@ -40,7 +40,8 @@ def decode_motion(reply):
     if rc:
         raise RPCRejected("bundled motion", rc)
     if (len(reply) not in (180,244) or phase >= len(PHASE) or flags not in (0, 1, 2) or
-            not count <= expected <= (len(reply)-116)//4):
+            not count <= expected <= (len(reply)-116)//4 or reply[21] not in (0,1) or
+            (reply[21]==0 and reply[22]!=0) or reply[22]>32):
         raise ValueError("Invalid bundled motion state")
     tick, fault, age, plan_id, start_id, checksum, start, duration = struct.unpack_from("<8I", reply, 24)
     active = flags == 2
@@ -49,6 +50,7 @@ def decode_motion(reply):
                  gravity_age_ms=None if age == 0xffffffff else age,
                  model_gravity_nm=None if age == 0xffffffff else list(struct.unpack_from("<5f", reply, 56)))
     path = dict(plan_id=plan_id, start_id=start_id, checksum=checksum,
+                planner_kind=reply[21], cycles=reply[22],
                 count=count, expected=expected, active=active, uploading=flags == 1,
                 start_ms=start, duration_ms=duration,
                 origin_deg=list(struct.unpack_from("<5f", reply, 76)) if active else None,
@@ -73,6 +75,8 @@ class Board:
         self.port, self.stream, self.collector = port, Stream(), Collector()
         self.session, self.ident = secrets.token_bytes(8), 0
         self.query_ident, self.motion_bundle, self._trajectory_plan = 0, False, None
+        self._trajectory_program = None
+        self.motion_bundle_version = MOTION_BUNDLE_VERSION
         self.latest = self.at = None
         self.on_feedback = self.last_counts = None
 
@@ -126,9 +130,10 @@ class Board:
             if exc.rc != INVALID_ARG:
                 raise
         else:
-            if version not in (0x594c4201, MOTION_BUNDLE_VERSION):
+            if version not in (0x594c4201, 0x594c4202, MOTION_BUNDLE_VERSION):
                 raise ValueError("Unknown bundled motion capability")
             self.motion_bundle = True
+            self.motion_bundle_version = version
 
     def write_prefix(self):
         # RPC responses can split/starve a five-frame telemetry snapshot.
@@ -203,16 +208,24 @@ class Board:
             raise ValueError("Firmware has no matching native-impedance test capability")
         self.rpc(22, value=0x494d4954)
 
-    def trajectory_upload(self, points):
+    def trajectory_upload(self, points, program=None):
         """Stage all q/v/a knots, verify count/hash; never starts or retries."""
-        from five_trajectory import FIELDS, pack_point, normalize_points, trajectory_hash
+        from five_trajectory import (FIELDS, pack_point, normalize_points, trajectory_hash,
+                                     normalize_program, pack_program)
+        from dm_serial import TRAJ_PROGRAM
         points = normalize_points(points)  # Validate EVERYTHING before any I/O.
+        program = normalize_program(program)
+        if program["kind"] and (not self.motion_bundle or self.motion_bundle_version != MOTION_BUNDLE_VERSION):
+            raise ValueError("Firmware lacks explicit common-progress bundle; no request sent")
         if self.motion_bundle:
             self._trajectory_plan = None
-            checksum = trajectory_hash(points)
+            self._trajectory_program = None
+            checksum = trajectory_hash(points, program)
             header = self.write_prefix()
             plan_id = self.ident
-            self.trajectory_ack(TRAJ_BEGIN, header, bytes((len(points),)), plan_id, 0, len(points))
+            self.trajectory_ack(TRAJ_PROGRAM if program["kind"] else TRAJ_BEGIN, header,
+                bytes((len(points),))+(pack_program(program) if program["kind"] else b""),
+                plan_id, 0, len(points))
             for index, point in enumerate(points):
                 body = struct.pack("<IB", plan_id, index) + pack_point(point)
                 stored = self.trajectory_ack(TRAJ_POINT, self.write_prefix(), body,
@@ -220,6 +233,7 @@ class Board:
             if stored != checksum:
                 raise ValueError("Complete trajectory upload/hash unconfirmed; no commit")
             self._trajectory_plan = plan_id, checksum
+            self._trajectory_program = program
             return points
         if self.rpc(248) != TRAJECTORY_VERSION:
             raise ValueError("Firmware has no matching preloaded five-axis Ruckig trajectory")
@@ -277,6 +291,10 @@ class Board:
             if (not path["active"] or path["uploading"] or
                     (path["plan_id"], path["start_id"], path["checksum"]) != (plan_id, start_id, checksum)):
                 raise RuntimeError("Trajectory start outcome unconfirmed; no replay")
+            if self._trajectory_program is not None and (
+                    path["planner_kind"] != self._trajectory_program["kind"] or
+                    path["cycles"] != self._trajectory_program["cycles"]):
+                raise RuntimeError("Trajectory program outcome unconfirmed; no replay")
             return path
         self.rpc(35, value=0x53504c4e)
         status = self.trajectory_status()

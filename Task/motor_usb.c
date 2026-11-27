@@ -353,6 +353,7 @@ static void motion_state(uint8_t *out,const FiveControl_Status *s)
     out[13]=(uint8_t)s->phase;out[14]=s->fresh;out[15]=s->enabled;
     out[16]=s->submitted;out[17]=s->limited;
     out[18]=path_flags(&path);out[19]=(uint8_t)path.count;out[20]=(uint8_t)path.expected;
+    out[21]=(uint8_t)path.program.kind;out[22]=(uint8_t)path.program.cycles;
     put32(out+24,sampled);put32(out+28,s->fault);
     put32(out+32,s->gravity_valid ? sampled-s->gravity_at : UINT32_MAX);
     put32(out+36,out[18] ? link.plan_id : 0);
@@ -373,9 +374,12 @@ static void motion_state(uint8_t *out,const FiveControl_Status *s)
 static BSP_CAN_Status_t trajectory_write(uint8_t type,const uint8_t *p,uint32_t now)
 {
     const uint32_t id=get32(p+8);
-    if (type==MOTOR_USB_TRAJ_BEGIN) {
+    if (type==MOTOR_USB_TRAJ_BEGIN || type==MOTOR_USB_TRAJ_PROGRAM) {
         if (now-get32(p+12)>500U) { return BSP_CAN_NOT_READY; }
-        const BSP_CAN_Status_t rc=FiveControl_TrajectoryBegin(p[16]);
+        FiveTrajectory_Program program={0};
+        if (type==MOTOR_USB_TRAJ_PROGRAM) { FiveTrajectory_DecodeProgram(&program,p+17); }
+        const BSP_CAN_Status_t rc=type==MOTOR_USB_TRAJ_PROGRAM ?
+            FiveControl_TrajectoryBeginProgram(p[16],&program) : FiveControl_TrajectoryBegin(p[16]);
         if (rc==BSP_CAN_OK) {
             link.plan_id=id;link.start_id=0;
             link.staged=0;link.cruise_ramp_ms=0;link.speed_joint=0;
@@ -414,8 +418,11 @@ static BSP_CAN_Status_t preset_write(uint8_t type,const uint8_t *p,uint32_t now)
     if (!s || now-get32(p+12)>500U || FiveControl_LocalTrajectoryOwned() ||
         s->phase==FIVE_MOTION || s->phase==FIVE_POSITION ||
         FiveControl_TrajectoryStatus().uploading) { return BSP_CAN_NOT_READY; }
-    if (type==MOTOR_USB_PRESET_BEGIN) {
-        if (!LookaroundStore_Begin(p[16])) { return BSP_CAN_NOT_READY; }
+    if (type==MOTOR_USB_PRESET_BEGIN || type==MOTOR_USB_PRESET_PROGRAM) {
+        FiveTrajectory_Program program={0};
+        if (type==MOTOR_USB_PRESET_PROGRAM) { FiveTrajectory_DecodeProgram(&program,p+17); }
+        if (!(type==MOTOR_USB_PRESET_PROGRAM ? LookaroundStore_BeginProgram(p[16],&program) :
+            LookaroundStore_Begin(p[16]))) { return BSP_CAN_NOT_READY; }
         link.preset_id=get32(p+8);return BSP_CAN_OK;
     }
     if (!link.preset_id || link.preset_id!=get32(p+16)) { return BSP_CAN_NOT_READY; }
@@ -437,6 +444,7 @@ static uint8_t request_length(uint8_t type)
     case MOTOR_USB_PRESET_SAVE: return MOTOR_USB_TRAJ_START_LEN;
     case MOTOR_USB_PRESET_QUERY: return MOTOR_USB_MOTION_QUERY_LEN;
     case MOTOR_USB_PRESET_READ: return MOTOR_USB_PRESET_READ_LEN;
+    case MOTOR_USB_TRAJ_PROGRAM: case MOTOR_USB_PRESET_PROGRAM: return MOTOR_USB_PROGRAM_LEN;
     default: return 0;
     }
 }
@@ -485,7 +493,8 @@ static void session_request(uint8_t req,const uint8_t *p,uint32_t now,
         else if (rpc[1]==10 && !rpc[2] && rpc[3]<=1 && !get32(rpc+4) && now-get32(p+12)<=500U) {
             *rc=(uint8_t)JointCalibration_SetIMU(rpc[3]!=0,now);
         } else { *rc=BSP_CAN_INVALID_ARG; }
-    } else if (req>=MOTOR_USB_PRESET_BEGIN && req<=MOTOR_USB_PRESET_SAVE) {
+    } else if ((req>=MOTOR_USB_PRESET_BEGIN && req<=MOTOR_USB_PRESET_SAVE) ||
+               req==MOTOR_USB_PRESET_PROGRAM) {
         *rc=(uint8_t)preset_write(req,p,now);preset_state(out);
     } else {
         *rc=(uint8_t)trajectory_write(req,p,now);
@@ -551,10 +560,12 @@ static void request(uint32_t now_ms)
         if (req==0x11U) { type=0x91U;length=20U; }
         else if (req==MOTOR_USB_PRESET_READ) {
             type=MOTOR_USB_PRESET_DATA;length=MOTOR_USB_PRESET_DATA_LEN;
-        } else if (req>=MOTOR_USB_PRESET_BEGIN && req<=MOTOR_USB_PRESET_QUERY) {
+        } else if ((req>=MOTOR_USB_PRESET_BEGIN && req<=MOTOR_USB_PRESET_QUERY) ||
+                   req==MOTOR_USB_PRESET_PROGRAM) {
             type=req==MOTOR_USB_PRESET_QUERY ? MOTOR_USB_PRESET_STATE : MOTOR_USB_PRESET_ACK;
             length=MOTOR_USB_PRESET_STATE_LEN;
-        } else if (req==MOTOR_USB_TRAJ_BEGIN || req==MOTOR_USB_TRAJ_POINT) {
+        } else if (req==MOTOR_USB_TRAJ_BEGIN || req==MOTOR_USB_TRAJ_POINT ||
+                   req==MOTOR_USB_TRAJ_PROGRAM) {
             type=MOTOR_USB_TRAJ_ACK;length=MOTOR_USB_TRAJ_ACK_LEN;
         } else {
             type=req==MOTOR_USB_TRAJ_START ? MOTOR_USB_TRAJ_RESULT : MOTOR_USB_MOTION_STATE;

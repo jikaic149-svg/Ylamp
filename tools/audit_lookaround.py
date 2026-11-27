@@ -10,6 +10,7 @@ from five_happy_motion import Geometry, CAPS
 from five_identify import HW
 from five_gravity_residual_report import support_gravity
 from five_inertia_identify import nominal_torque
+from lookaround_preset import load_preset
 
 
 def main():
@@ -18,10 +19,15 @@ def main():
         cli.add_argument("--"+name,type=Path,required=True)
     cli.add_argument("--origin",type=float,nargs=5,help="Explicit software-degree KEY pose for this finite audit")
     args=cli.parse_args()
-    template=normalize_points(json.loads(args.preset.read_text(encoding="utf-8"))["points"])
+    template,program=load_preset(args.preset)
     anchor=np.array(args.origin if args.origin else template[0]["position_deg"])
     points=relative_points(template,anchor)
-    curve=RuckigTrajectory(anchor,points,library=args.native)
+    curve=RuckigTrajectory(anchor,points,library=args.native,program=program)
+    entry_seconds=curve.times[1]
+    if program["kind"]:
+        from five_cruise_plan import velocity_transition
+        entry_seconds=sum(t for t,_ in velocity_transition(0,program["velocity_rad_s"],
+            program["acceleration_rad_s2"],program["jerk_rad_s3"]))+2*program["half_window_s"]
     q,v,a=curve.sample(np.arange(0,curve.duration_ms+1,2)*.001)
     assert np.all(np.max(abs(v),axis=0)<=curve.limits[:,0]+1e-5)
     assert np.all(np.max(abs(a),axis=0)<=curve.limits[:,1]+1e-5)
@@ -36,8 +42,9 @@ def main():
     for signs in itertools.product((-1,1),repeat=5):
         sign=np.array(signs)
         for origin,velocity in ((anchor+sign*2.95,None),(anchor+sign*2.5,sign*.02)):
-            entry=RuckigTrajectory(origin,relative_points(template,origin),library=args.native,origin_velocity_rad_s=velocity)
-            eq,ev,ea=entry.sample(np.linspace(0,entry.times[1],101))
+            entry=RuckigTrajectory(origin,relative_points(template,origin),library=args.native,
+                                  origin_velocity_rad_s=velocity,program=program)
+            eq,ev,ea=entry.sample(np.linspace(0,entry_seconds,101))
             accepted+=1;entry_peak=np.maximum(entry_peak,torque(eq,ev,ea))
             entries.extend(eq[::25]+HW[:,6])
     with Geometry() as geometry:
@@ -49,7 +56,8 @@ def main():
     report=dict(firmware_sha256=hashlib.sha256(args.firmware.read_bytes()).hexdigest(),
         preset_sha256=hashlib.sha256(args.preset.read_bytes()).hexdigest(),
         native_library_sha256=hashlib.sha256(args.native.read_bytes()).hexdigest(),
-        count=len(points),template_fnv1a32=trajectory_hash(template),rebased_fnv1a32=trajectory_hash(points),
+        count=len(points),program=program,template_fnv1a32=trajectory_hash(template,program),
+        rebased_fnv1a32=trajectory_hash(points,program),
         captured_origin_deg=anchor.tolist(),nominal_duration_ms=curve.duration_ms,
         reference_samples=len(q),model=model,nominal_CAD=nominal,entry_CAD=approach,
         sampled_entry_cases=64,rebased_entry_cases=accepted,

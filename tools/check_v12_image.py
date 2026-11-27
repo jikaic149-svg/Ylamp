@@ -43,7 +43,10 @@ def reachable(graph, root):
 
 
 def check_calls(graph, velocity_loop=False, manual_drag=False,
-                continuous_trajectory=False, active_friction=False, lookaround=False):
+                continuous_trajectory=False, active_friction=False, lookaround=False,
+                common_progress=False):
+    lookaround=lookaround or common_progress
+    continuous_trajectory=continuous_trajectory or common_progress
     # FreeRTOS starts control_task by pointer; check the registration separately.
     required = {
         "Reset_Handler": ("main",),
@@ -71,7 +74,8 @@ def check_calls(graph, velocity_loop=False, manual_drag=False,
         required["main"] += ("LookaroundStore_Init", "W25Q64_Read")
         required["LookaroundTask_Run"] += ("LookaroundStore_Run",)
         required["MotorUSB_Run"] += ("LookaroundStore_Begin", "LookaroundStore_Append", "LookaroundStore_Save")
-        required["FiveControl_LocalTrajectoryBegin"] = ("FiveTrajectory_Begin",)
+        required["FiveControl_LocalTrajectoryBegin"] = (
+            "FiveTrajectory_BeginProgram" if common_progress else "FiveTrajectory_Begin",)
         # ARM Release inlines FiveControl_Idle here; inspect its gravity/cancel calls.
         required["FiveControl_LocalTrajectoryStep"] = ("FiveTrajectory_AppendPoint",
             "FiveTrajectory_RelativePoint", "FiveTrajectory_PrepareStart", "FiveTrajectory_Start",
@@ -99,6 +103,13 @@ def check_calls(graph, velocity_loop=False, manual_drag=False,
         required["FiveMIT_SampleFeedback"] = ("FiveMIT_SpeedFrictionTorque", "FiveDynamics_GravityLoad")
         required["FiveMIT_SampleReferenceFeedback"] = ("FiveMIT_SpeedFrictionTorque",
                                                       "FiveDynamics_GravityLoad")
+    if common_progress:
+        required["MotorUSB_Run"] += ("FiveControl_TrajectoryBeginProgram","LookaroundStore_BeginProgram",
+                                     "FiveTrajectory_DecodeProgram")
+        required["LookaroundTask_Run"] += ("LookaroundStore_Program","FiveControl_LocalTrajectoryBeginProgram")
+        required["FiveControl_TrajectoryBeginProgram"] = ("FiveTrajectory_BeginProgram",)
+        required["FiveControl_LocalTrajectoryBeginProgram"] = ("FiveTrajectory_BeginProgram",)
+        required["FiveTrajectory_BeginProgram"] = ("FiveTrajectory_ValidateProgram",)
     failures = []
     for root, targets in required.items():
         calls = reachable(graph, root)
@@ -122,6 +133,10 @@ def check_calls(graph, velocity_loop=False, manual_drag=False,
         if any("ruckig" in name and "calculate" in name
                for name in reachable(graph,"FiveControl_Tick")):
             failures.append("Ruckig replanning appears in the 500Hz motion tick")
+    if common_progress:
+        hot=reachable(graph,"FiveControl_Tick")
+        if "FiveTrajectory_BeginProgram" in hot or any("CommonProgress" in name and "build" in name for name in hot):
+            failures.append("common-progress planning appears in the 500Hz motion tick")
     old = {"MotorTask_Run", "J25Shadow_Tick", "CanCheck_Run", "J5Test_Run",
            "DM_Motor_Disable", "BSP_CAN_RecoverBusOff", "NVIC_SystemReset"}
     failures.extend(f"wrong control owner: {name}" for name in sorted(old & reachable(graph, "Ylamp_ControlStep")))
@@ -262,7 +277,8 @@ def support_bytes(manual_drag=False):
 
 
 def inspect(elf, binary, objdump, objcopy, velocity_loop=False, manual_drag=False,
-            continuous_trajectory=False, active_friction=False, lookaround=False):
+            continuous_trajectory=False, active_friction=False, lookaround=False, common_progress=False):
+    lookaround=lookaround or common_progress
     def dump(*flags):
         return subprocess.check_output([objdump, *flags, elf], encoding="utf-8", errors="replace")
 
@@ -278,7 +294,7 @@ def inspect(elf, binary, objdump, objcopy, velocity_loop=False, manual_drag=Fals
             raise ValueError("BIN differs from ELF load image")
     asm, symbols = dump("-d"), dump("-t")
     failures = check_calls(call_graph(asm), velocity_loop, manual_drag,
-                           continuous_trajectory or lookaround, active_friction, lookaround)
+                           continuous_trajectory or lookaround, active_friction, lookaround, common_progress)
     if re.search(r"\b(?:FiveControl_ReverseJ3|FiveSupport_ApplyReverseJ3)\b", symbols):
         failures.append("retired J3 reverse trial present")
     if lookaround and re.search(r"\bFiveTrajectory_EntryWithin\b", symbols):
@@ -295,8 +311,12 @@ def inspect(elf, binary, objdump, objcopy, velocity_loop=False, manual_drag=Fals
             failures.append("built-in lookaround point fallback present")
         cache = re.search(r"^([\da-fA-F]+)\s+l\s+O\s+\.trajectory_buffer\s+([\da-fA-F]+)\s+trajectory$",
                           symbols, re.M)
-        if not cache or not 0x24000000<=int(cache[1],16)<0x24050000 or int(cache[2],16)<120*1024:
+        if (not cache or not 0x24000000<=int(cache[1],16)<0x24050000 or
+                not 120*1024<=int(cache[2],16)<=128*1024 or
+                int(cache[1],16)+int(cache[2],16)>0x24050000):
             failures.append("32-profile cache is not in bounded AXI SRAM")
+    if common_progress:
+        tables["g_five_trajectory_cruise_floor_rad_s"]=struct.pack("<d",.16)
     for name, expected in tables.items():
         table = re.search(r"^([\da-fA-F]+)\s+g\s+O\s+\.rodata\s+([\da-fA-F]+)\s+"+name+"$", symbols, re.M)
         offset = int(table[1], 16) - FLASH if table else -1
@@ -319,11 +339,14 @@ def main():
                    help="also require total F reachable from ordinary Move and Ruckig feedback")
     p.add_argument("--lookaround", action="store_true",
                    help="require KEY/W25Q64 preset loader, explicit save and AXI planning cache")
+    p.add_argument("--common-progress", action="store_true",
+                   help="also require explicit KEY/USB common-progress program and bounded cache")
     args = p.parse_args()
     try:
         failures, digest = inspect(args.elf, args.bin, args.objdump, args.objcopy,
                                    args.velocity_loop, args.manual_drag,
-                                   args.continuous_trajectory, args.active_friction, args.lookaround)
+                                   args.continuous_trajectory, args.active_friction, args.lookaround,
+                                   args.common_progress)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         p.exit(1, f"V1.2 BLOCKED: {exc}\n")
     if failures:

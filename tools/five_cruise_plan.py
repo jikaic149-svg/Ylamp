@@ -366,16 +366,20 @@ def continuous_extrema_check(curve):
         method="all interval derivative roots plus all boundaries; floating-point not formal proof")
 
 
-def model_check(origin_deg, curve):
+def model_check(origin_deg, curve, native=None):
     # Existing model/config, once-only F, NO hardware connection.
     from five_identify import HW, REFS
     from five_gravity_residual_report import support_gravity
     from five_inertia_identify import nominal_torque
     from five_trajectory import reference_friction
     from five_happy_motion import CAPS
-    t, scalar = curve.grid(.002)
-    q_sw = np.deg2rad(origin_deg)+scalar[:, :1]*RATIO
-    v, a = scalar[:, 1:2]*RATIO, scalar[:, 2:3]*RATIO
+    if native is None:
+        t, scalar = curve.grid(.002)
+        q_sw = np.deg2rad(origin_deg)+scalar[:, :1]*RATIO
+        v, a = scalar[:, 1:2]*RATIO, scalar[:, 2:3]*RATIO
+    else:
+        t=np.arange(0,native.duration_ms+1,2)*.001
+        q_deg,v,a=native.sample(t);q_sw=np.deg2rad(q_deg)
     q_raw = q_sw+REFS[:, 0]
     margin = np.minimum(q_raw-REFS[:, 1], REFS[:, 2]-q_raw).min(axis=0)
     cad = q_sw+np.deg2rad(HW[:, 6])
@@ -425,10 +429,80 @@ def export_csv(path, origin_deg, curve):
     np.savetxt(path, table, delimiter=",", header=",".join(names), comments="", fmt="%.12g")
 
 
+def program_points(program, origin_deg):
+    """32 q/v/a witnesses of the SAME analytic native program, no device IO."""
+    from five_trajectory import normalize_program, normalize_points
+    p = normalize_program(program)
+    if p["kind"] != 1:
+        raise ValueError("Expected explicit common-progress program")
+    curve = SmoothedCurve(make_raw(p["velocity_rad_s"], p["acceleration_rad_s2"],
+                                  p["jerk_rad_s3"], cycles=p["cycles"]), p["half_window_s"])
+    duration = math.ceil(curve.duration*500)*2
+    times = np.rint(np.linspace(2, duration, 32)).astype(int)
+    scalar = curve.sample(times*.001)
+    ratio = 2*np.array(p["amplitude_rad"])
+    points = [dict(at_ms=int(at), position_deg=(np.asarray(origin_deg)+row[0]*ratio*180/np.pi).tolist(),
+                   velocity_rad_s=(row[1]*ratio).tolist(),
+                   acceleration_rad_s2=(row[2]*ratio).tolist()) for at, row in zip(times, scalar)]
+    points[0] = dict(at_ms=2, position_deg=list(origin_deg),
+                     velocity_rad_s=[0]*5, acceleration_rad_s2=[0]*5)
+    for point in points:
+        for name in ("position_deg","velocity_rad_s","acceleration_rad_s2"):
+            point[name]=[0. if value==0 else value for value in point[name]]
+    return normalize_points(points)
+
+
+def validate_native_program(library, origin_deg):
+    """Independent full-curve checks of the actual production Mode/config."""
+    from five_trajectory import RuckigTrajectory, default_program
+    results=[]
+    for cycles,moving in ((3,False),(17,False),(17,True)):
+        p=default_program(library);p["cycles"]=cycles
+        points=program_points(p,origin_deg)
+        # Historical initial-v fixture, not a fresh hardware observation.
+        v0=np.array([-.002442,-.007326,.0073278,-.007326,-.007326]
+                    if moving else [0]*5,dtype=np.float32).astype(float)
+        native=RuckigTrajectory(origin_deg,points,library=library,program=p,
+                                origin_velocity_rad_s=v0)
+        t=np.arange(0,native.duration_ms+1)*.001
+        q,v,a=native.sample(t)
+        curve=SmoothedCurve(make_raw(p["velocity_rad_s"],p["acceleration_rad_s2"],
+            p["jerk_rad_s3"],cycles=cycles),p["half_window_s"])
+        scalar=curve.sample(t);ratio=2*np.asarray(p["amplitude_rad"])
+        expected_q=np.asarray(points[0]["position_deg"])+scalar[:,:1]*ratio*180/np.pi
+        expected_v=scalar[:,1:2]*ratio;expected_a=scalar[:,2:3]*ratio
+        if moving:
+            entry=curve.raw.entry_duration+curve.width;u=np.clip(t/entry,0,1)
+            f=u-20*u**4+45*u**5-36*u**6+10*u**7
+            df=1-80*u**3+225*u**4-216*u**5+70*u**6
+            ddf=-240*u**2+900*u**3-1080*u**4+420*u**5
+            expected_q+=f[:,None]*entry*v0*180/np.pi
+            expected_v+=df[:,None]*v0;expected_a+=ddf[:,None]*v0/entry
+        errors=[np.max(abs(actual-expected),axis=0) for actual,expected in
+                ((q,expected_q),(v,expected_v),(a,expected_a))]
+        jerk=np.max(abs(np.diff(a,axis=0)/.001),axis=0)
+        if (np.max(errors[0])>2e-10 or np.max(errors[1])>4e-8 or np.max(errors[2])>8e-8 or
+            np.any(np.max(abs(v),axis=0)>VMAX+1e-6) or
+            np.any(np.max(abs(a),axis=0)>AMAX+1e-6) or np.any(jerk>JMAX+.002)):
+            raise ValueError("Production common-progress/independent reference mismatch")
+        nominal=model_check(origin_deg,curve,native=native)
+        if not nominal["passed"]:
+            raise ValueError("Production native nominal model check failed")
+        results.append(dict(cycles=cycles,moving_initial_fixture=moving,program=p,
+            origin_velocity_rad_s=v0.tolist(),duration_ms=native.duration_ms,samples_1ms=len(t),
+            max_q_error_deg=errors[0].tolist(),max_v_error_rad_s=errors[1].tolist(),
+            max_a_error_rad_s2=errors[2].tolist(),sampled_peak_jerk_rad_s3=jerk.tolist(),
+            nominal=nominal,passed=True))
+    return dict(passed=True,library=str(library),sha256=sha(library),cases=results,
+        hardware_access=False,actual_tracking_error_not_measured=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--native", type=Path, required=True)
+    parser.add_argument("--native-library",type=Path,
+                        help="Also verify the actual production common-progress Mode/config")
     parser.add_argument("--skip-cad", action="store_true",
                         help="Explicitly leave CAD unverified (never implies a pass)")
     args = parser.parse_args()
@@ -445,7 +519,7 @@ def main():
         export_csv(args.output/f"{name}_reference.csv", origin, candidate)
     kinematics = verify_kinematics(curve)
     report = dict(schema="ylamp-offline-cruise-planning-1",
-        hardware_access=False, firmware_modified=False, not_deployed=True,
+        hardware_access=False, firmware_modified_by_this_tool=False, not_deployed=True,
         geometry_family="q_sw=historical_origin+ratio*x, x in [-.5,+.5] rad",
         historical_origin_deg=origin.tolist(), ratio=RATIO.tolist(),
         old_phase_geometry_not_preserved=True, cruise_floor_rad_s=FLOOR,
@@ -466,8 +540,10 @@ def main():
             "4ms search; selected curve independently checked at 1ms and polynomial extrema",
             "Exact positive moving average makes jerk continuous; snap still has steps",
             "Model assumes zero tracking error; actual friction/control and contact are unproved",
-            "Existing 32-point Ruckig interface would reshape this curve; not ready to upload",
-            "MCU integration, memory, WCET, live initial-state capture and physical AB remain undone"])
+            "Legacy Ruckig mode reshapes this curve; explicit common-progress program is required",
+            "Host/native checks do not establish MCU WCET, fresh live state, or physical tracking"])
+    if args.native_library:
+        report["production_native"]=validate_native_program(args.native_library,origin)
     if args.skip_cad:
         report["cad"] = dict(passed=False, skipped=True)
     else:
@@ -490,7 +566,8 @@ def main():
         "tools/five_trajectory.py", "tools/five_identify.py", "tools/five_inertia_identify.py",
         "tools/five_gravity_residual_report.py", "config/five_mit.c",
         "config/joint_references.def", "Mode/five_trajectory.cpp",
-        "tests/test_five_cruise_plan.py")}
+        "tests/test_five_cruise_plan.py", "Algorithm/common_progress.hpp",
+        "config/five_trajectory.c", "Task/lookaround_store.c", "Task/motor_usb.c")}
     with (args.output/"report.json").open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
     print(json.dumps(dict(output=str(args.output), selected=best, model=report["model"],

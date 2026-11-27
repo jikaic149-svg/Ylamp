@@ -397,6 +397,11 @@ BSP_CAN_Status_t FiveControl_TrajectoryBegin(unsigned points)
     if (c.local_trajectory || !trajectory_idle()) { return BSP_CAN_NOT_READY; }
     return FiveTrajectory_Begin(&trajectory,points) ? BSP_CAN_OK : BSP_CAN_INVALID_ARG;
 }
+BSP_CAN_Status_t FiveControl_TrajectoryBeginProgram(unsigned points,const FiveTrajectory_Program *program)
+{
+    if (c.local_trajectory || !trajectory_idle()) { return BSP_CAN_NOT_READY; }
+    return FiveTrajectory_BeginProgram(&trajectory,points,program) ? BSP_CAN_OK : BSP_CAN_INVALID_ARG;
+}
 BSP_CAN_Status_t FiveControl_TrajectorySet(unsigned axis,unsigned derivative,float value)
 {
     if (__get_IPSR() || !c.init || c.local_trajectory) { return BSP_CAN_NOT_READY; }
@@ -448,11 +453,16 @@ FiveTrajectory_Status FiveControl_TrajectoryStatus(void)
 bool FiveControl_LocalTrajectoryOwned(void) { return c.local_trajectory; }
 BSP_CAN_Status_t FiveControl_LocalTrajectoryBegin(unsigned points)
 {
+    const FiveTrajectory_Program legacy={0};
+    return FiveControl_LocalTrajectoryBeginProgram(points,&legacy);
+}
+BSP_CAN_Status_t FiveControl_LocalTrajectoryBeginProgram(unsigned points,const FiveTrajectory_Program *program)
+{
     if (c.local_trajectory || c.s.phase!=FIVE_DRAG || !c.drag.active ||
         trajectory.uploading || !trajectory_idle()) {
         return BSP_CAN_NOT_READY;
     }
-    if (!FiveTrajectory_Begin(&trajectory,points)) { return BSP_CAN_INVALID_ARG; }
+    if (!FiveTrajectory_BeginProgram(&trajectory,points,program)) { return BSP_CAN_INVALID_ARG; }
     memcpy(c.local_origin_deg,c.x.software_deg,sizeof c.local_origin_deg);
     c.local_trajectory=true;
     return BSP_CAN_OK;

@@ -10,14 +10,29 @@ import time
 import zlib
 
 from dm_serial import (PRESET_BEGIN, PRESET_POINT, PRESET_SAVE, PRESET_QUERY, PRESET_ACK,
-                       PRESET_STATE, PRESET_READ, PRESET_DATA)
+                       PRESET_STATE, PRESET_READ, PRESET_DATA, PRESET_PROGRAM)
 from five_control import Board, RPCRejected, ReplyTimeout
-from five_trajectory import normalize_points, pack_point, trajectory_hash
+from five_trajectory import (normalize_points, pack_point, trajectory_hash, normalize_program,
+                             pack_program, default_program, RuckigTrajectory)
 from usb_monitor import serial_port
 
-VERSION = 0x594c5001
+VERSION = 0x594c5002
 DEFAULT = Path(__file__).resolve().parents[1]/"config/lookaround.json"
 ANCHOR = [131, -1, 19, 116, 14]
+COMMON_ANCHOR = [129.85205078125, 7.134474277496338, 8.379634857177734,
+                 116.73790740966797, 4.294863700866699]
+
+
+def load_preset(path):
+    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    if record.get("format") not in ("ylamp-lookaround-v1", "ylamp-lookaround-v2"):
+        raise ValueError("Unknown external preset format")
+    if record["format"].endswith("v2") and "program" not in record:
+        raise ValueError("Common-progress preset lacks explicit program")
+    program = normalize_program(record.get("program"))
+    if bool(program["kind"]) != record["format"].endswith("v2"):
+        raise ValueError("Preset format/program mismatch")
+    return normalize_points(record["points"]), program
 
 
 def from_csv(path):
@@ -83,25 +98,32 @@ def read_region(board):
     return bytes(image)
 
 
-def verify_region(image,points,state):
+def verify_region(image,points,state,program=None):
+    program = normalize_program(program)
     expected = b"".join(pack_point(p) for p in normalize_points(points))
+    header, version = (128, 2) if program["kind"] else (64, 1)
     for slot in (0,1):
         b=image[slot*4096:(slot+1)*4096]
-        magic,version,sequence,count,length,crc,fnv = struct.unpack_from("<7I",b)
-        if (magic,version,sequence,count,length,fnv)!=(0x594c5031,1,state["sequence"],
-                len(points),len(expected),trajectory_hash(points)):
+        magic,actual_version,sequence,count,length,crc,fnv = struct.unpack_from("<7I",b)
+        if (magic,actual_version,sequence,count,length,fnv)!=(0x594c5031,version,state["sequence"],
+                len(points),len(expected),trajectory_hash(points,program)):
             continue
         if (struct.unpack_from("<I",b,60)[0]!=0x434f4d54 or
                 struct.unpack_from("<I",b,56)[0]!=zlib.crc32(b[:56]) or
-                crc!=zlib.crc32(b[64:64+length]) or b[64:64+length]!=expected):
+                crc!=zlib.crc32(b[header:header+length]) or b[header:header+length]!=expected):
             raise ValueError("Complete external flash readback differs from uploaded preset")
+        if program["kind"] and (b[64:108] != pack_program(program) or
+                struct.unpack_from("<III", b, 32) != (128, zlib.crc32(b[64:108]), 44)):
+            raise ValueError("External preset program/CRC differs")
         return slot
     raise ValueError("Committed external preset absent from complete readback")
 
 
-def provision(board, points):
+def provision(board, points, program=None):
     points = normalize_points(points)
-    if board.rpc(246) != VERSION:
+    program = normalize_program(program)
+    version = board.rpc(246)
+    if version not in (0x594c5001, VERSION) or (program["kind"] and version != VERSION):
         raise ValueError("Firmware lacks W25Q64 preset support; no fallback to motion commands")
     before = query(board)
     header = board.write_prefix()
@@ -110,12 +132,13 @@ def provision(board, points):
     def write(kind, prefix, body):
         return decode(board.exchange(kind, prefix+body, PRESET_ACK, prefix[:12]))
 
-    state = write(PRESET_BEGIN, header, bytes([len(points)]))
+    state = write(PRESET_PROGRAM if program["kind"] else PRESET_BEGIN, header,
+                  bytes([len(points)])+(pack_program(program) if program["kind"] else b""))
     for index, point in enumerate(points):
         state = write(PRESET_POINT, board.write_prefix(), struct.pack("<IB", preset_id, index)+pack_point(point))
         if (state["preset_id"], state["staged_count"], state["expected"]) != (preset_id, index+1, len(points)):
             raise ValueError("Preset upload identity/count mismatch; not saved")
-    checksum = trajectory_hash(points)
+    checksum = trajectory_hash(points, program)
     if state["staged_checksum"] != checksum:
         raise ValueError("Preset upload checksum mismatch; not saved")
     # An absent SAVE ACK is an unknown outcome: QUERY only, never replay SAVE.
@@ -143,6 +166,9 @@ def main():
     generate = actions.add_parser("generate")
     generate.add_argument("--csv", type=Path, required=True)
     generate.add_argument("--output", type=Path, required=True)
+    common = actions.add_parser("generate-common")
+    common.add_argument("--cycles", type=int, default=3)
+    common.add_argument("--output", type=Path, required=True)
     for name in ("status", "save"):
         sub = actions.add_parser(name)
         sub.add_argument("--port", required=True)
@@ -151,6 +177,23 @@ def main():
             sub.add_argument("--backup", type=Path, required=True)
             sub.add_argument("--readback", type=Path, required=True)
     args = parser.parse_args()
+    if args.action == "generate-common":
+        from five_cruise_plan import program_points
+        program = default_program()
+        program["cycles"] = args.cycles
+        program = normalize_program(program)
+        points = program_points(program, COMMON_ANCHOR)
+        native = RuckigTrajectory(COMMON_ANCHOR, points, program=program)
+        record = dict(format="ylamp-lookaround-v2", program=program,
+            playback_origin="current_position_at_key",
+            anchor_source="historical_offline_fixture_not_live_pose",
+            duration_ms=native.duration_ms, points=points)
+        with args.output.open("x", encoding="utf-8") as output:
+            json.dump(record, output, indent=2, allow_nan=False)
+            output.write("\n")
+        print(f"{len(points)} points, {native.duration_ms} ms, FNV1a32 "
+              f"{trajectory_hash(points,program):08x}; no hardware accessed")
+        return
     if args.action == "generate":
         points = from_csv(args.csv)
         record = dict(format="ylamp-lookaround-v1", source_sha256=hashlib.sha256(args.csv.read_bytes()).hexdigest(),
@@ -160,12 +203,13 @@ def main():
             output.write("\n")
         print(f"{len(points)} points, FNV1a32 {trajectory_hash(points):08x}; no hardware accessed")
         return
-    points = normalize_points(json.loads(args.preset.read_text(encoding="utf-8"))["points"]) if args.action == "save" else None
+    points, program = load_preset(args.preset) if args.action == "save" else (None, None)
     with serial_port(args.port) as port:
         board = Board(port)
         try:
             board.connect()
-            if board.rpc(246) != VERSION:
+            version = board.rpc(246)
+            if version not in (0x594c5001, VERSION) or (program and program["kind"] and version != VERSION):
                 raise ValueError("Firmware lacks matching external preset support")
             if points:
                 if args.backup.exists() or args.readback.exists():
@@ -173,12 +217,12 @@ def main():
                 before = read_region(board)
                 with args.backup.open("xb") as output:
                     output.write(before)
-            result = provision(board, points) if points else query(board)
+            result = provision(board, points, program) if points else query(board)
             if points:
                 after = read_region(board)
                 with args.readback.open("xb") as output:
                     output.write(after)
-                result["slot"]=verify_region(after,points,result)
+                result["slot"]=verify_region(after,points,result,program)
                 result["backup_sha256"]=hashlib.sha256(before).hexdigest()
                 result["readback_sha256"]=hashlib.sha256(after).hexdigest()
             print(json.dumps(result, indent=2))

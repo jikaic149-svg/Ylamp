@@ -46,7 +46,8 @@ class MotionBundleTests(unittest.TestCase):
                 (RPCRejected("field247", 3), False, RPCRejected),
                 (ReplyTimeout(), False, ReplyTimeout),
                 (0x594c4201, True, None),
-                (0x594c4203, False, ValueError)):
+                (0x594c4202, True, None),
+                (0x594c4204, False, ValueError)):
             with self.subTest(reply=reply):
                 board = self.board()
                 board.motion_bundle = False
@@ -89,6 +90,32 @@ class MotionBundleTests(unittest.TestCase):
                         board.trajectory_start()
                 self.assertEqual([call.args[0] for call in board.exchange.call_args_list],
                                  [TRAJ_BEGIN, TRAJ_POINT, TRAJ_POINT])
+
+    def test_common_program_binds_parameters_and_never_falls_back_on_old_firmware(self):
+        from dm_serial import TRAJ_PROGRAM
+        from five_trajectory import default_program,pack_program
+        from five_cruise_plan import program_points
+        from lookaround_preset import COMMON_ANCHOR
+        program=default_program();knots=program_points(program,COMMON_ANCHOR)
+        checksum=trajectory_hash(knots,program)
+        board=self.board()
+        def ack(kind,payload,expected,prefix):
+            self.assertEqual(expected,TRAJ_ACK)
+            if kind==TRAJ_PROGRAM:
+                self.assertEqual(payload[16:],bytes([32])+pack_program(program));count=0
+            else:
+                self.assertEqual(kind,TRAJ_POINT)
+                count=payload[20]+1
+            return prefix+struct.pack("<4B2I",0,count,32,1,1,checksum)
+        board.exchange=Mock(side_effect=ack)
+        self.assertEqual(board.trajectory_upload(knots,program),knots)
+        self.assertEqual(board._trajectory_plan,(1,checksum))
+        self.assertEqual(board.exchange.call_count,33)
+        for version in (0x594c4201,0x594c4202):
+            board=self.board();board.motion_bundle_version=version;board.exchange=Mock()
+            with self.assertRaisesRegex(ValueError,"no request"):
+                board.trajectory_upload(knots,program)
+            board.exchange.assert_not_called()
 
     def test_status_one_query_and_does_not_advance_write_id(self):
         board = self.board()

@@ -27,6 +27,7 @@ static FiveControl_Status control;
 static FiveTrajectory_Status trajectory;
 static unsigned trajectory_starts;
 static unsigned point_calls;
+static unsigned program_begin_calls;
 static uint32_t point_hash;
 static YummyIMU_Status_t imu;
 static BMI088_Sample_t bmi;
@@ -36,6 +37,8 @@ bool FiveControl_LocalTrajectoryOwned(void) { return false; }
 const LookaroundStore_Status *LookaroundStore_StatusNow(void) { return &preset; }
 bool LookaroundStore_Begin(unsigned n)
 { preset=(LookaroundStore_Status){.flags=LOOKAROUND_READY|LOOKAROUND_UPLOADING,.expected=n};return n<=32 && n>0; }
+bool LookaroundStore_BeginProgram(unsigned n,const FiveTrajectory_Program *program)
+{ return FiveTrajectory_ValidateProgram(program) && LookaroundStore_Begin(n); }
 bool LookaroundStore_Append(unsigned index,const uint8_t bytes[64])
 { (void)bytes;if (index!=preset.staged_count) { return false; }++preset.staged_count;return true; }
 bool LookaroundStore_Save(uint32_t checksum)
@@ -75,6 +78,14 @@ BSP_CAN_Status_t FiveControl_Speed(unsigned joint,float speed,uint32_t ms,uint32
 }
 BSP_CAN_Status_t FiveControl_TrajectoryBegin(unsigned count)
 { trajectory=(FiveTrajectory_Status){.expected=count,.uploading=true};return BSP_CAN_OK; }
+BSP_CAN_Status_t FiveControl_TrajectoryBeginProgram(unsigned count,const FiveTrajectory_Program *program)
+{
+    if (!FiveTrajectory_ValidateProgram(program)) { return BSP_CAN_INVALID_ARG; }
+    const BSP_CAN_Status_t rc=FiveControl_TrajectoryBegin(count);
+    trajectory.program=*program;trajectory.checksum=FiveTrajectory_ProgramHash(program);
+    ++program_begin_calls;
+    return rc;
+}
 BSP_CAN_Status_t FiveControl_TrajectorySet(unsigned axis,unsigned derivative,float value)
 { assert(axis<5 && derivative<3 && isfinite(value));return BSP_CAN_OK; }
 BSP_CAN_Status_t FiveControl_TrajectoryAppend(uint32_t at)
@@ -472,6 +483,22 @@ int main(void)
     motion_frame(MOTOR_USB_PRESET_READ,1001,payload,4,false,false);assert(!MotorUSB_Run());
     assert(motion_response(MOTOR_USB_PRESET_DATA,1001,244)[12]==BSP_CAN_INVALID_ARG);
     assert(actuator_calls==motors_before && trajectory_starts==2);
+    /* Explicit 61B program BEGIN crosses the 64B RX-loop budget, binds the
+     * complete descriptor, is deduplicated, and cannot start motion. */
+    set32(payload,test_tick);payload[4]=32;
+    FiveTrajectory_EncodeProgram(payload+5,&g_five_trajectory_common_default);
+    motion_frame(MOTOR_USB_TRAJ_PROGRAM,38,payload,49,false,false);
+    (void)MotorUSB_Run();assert(!MotorUSB_Run());
+    reply=motion_response(MOTOR_USB_TRAJ_ACK,38,24);
+    assert(!reply[12] && u32(reply+20)==FiveTrajectory_ProgramHash(&g_five_trajectory_common_default));
+    assert(program_begin_calls==1 && !trajectory.active && actuator_calls==motors_before);
+    motion_frame(MOTOR_USB_TRAJ_PROGRAM,38,payload,49,false,false);
+    (void)MotorUSB_Run();assert(!MotorUSB_Run());
+    assert(!motion_response(MOTOR_USB_TRAJ_ACK,38,24)[12] && program_begin_calls==1);
+    FiveControl_TrajectoryDiscard();
+    motion_frame(MOTOR_USB_PRESET_PROGRAM,39,payload,49,false,false);
+    (void)MotorUSB_Run();assert(!MotorUSB_Run());
+    assert(!motion_response(MOTOR_USB_PRESET_ACK,39,40)[12] && actuator_calls==motors_before);
     puts("USB observer and motion bundle: split/CRC/binding/expiry/ownership/DTR PASS");
     return 0;
 }

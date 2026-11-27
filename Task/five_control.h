@@ -37,10 +37,11 @@ BSP_CAN_Status_t FiveControl_Move(const double target_deg[FIVE_AXES],uint32_t du
  * analytically and checks its endpoint against original travel. No rest gate. */
 BSP_CAN_Status_t FiveControl_Speed(unsigned joint,float velocity_rad_s,
                                   uint32_t duration_ms,uint32_t ramp_ms);
-/* One bounded, fully precomputed five-axis Ruckig trajectory. Upload preserves idle output;
+/* One bounded, precomputed Ruckig or explicit common-progress trajectory. Upload preserves idle output;
  * commit captures actual start and uses the SAME Move ownership/gains/G/M/C/
  * torque budgets/hold/fault and KEY/session cancellation. No enable/retry. */
 BSP_CAN_Status_t FiveControl_TrajectoryBegin(unsigned points);
+BSP_CAN_Status_t FiveControl_TrajectoryBeginProgram(unsigned points,const FiveTrajectory_Program *program);
 BSP_CAN_Status_t FiveControl_TrajectorySet(unsigned axis,unsigned derivative,float value);
 BSP_CAN_Status_t FiveControl_TrajectoryAppend(uint32_t relative_ms);
 BSP_CAN_Status_t FiveControl_TrajectoryAppendPoint(const FiveTrajectory_Point *point);
@@ -49,9 +50,12 @@ void FiveControl_TrajectoryDiscard(void); /* Incomplete upload only, never an ac
 FiveTrajectory_Status FiveControl_TrajectoryStatus(void);
 /* Local preset; capture measured q at KEY acceptance, then use q_key +
  * (template_q - template_first_q), retaining all v/a and times. Caller advances
- * at most one planning step per tick. Same Ruckig/travel checks as USB motion.
+ * at most one staging step per tick. Same selected planner/travel checks as USB.
+ * Common-progress uses the freshest q/v at actual start as its true origin;
+ * no first-point return detour is inserted after the upload interval.
  * Normal completion and KEY cancellation go to pure G. USB release ignores it. */
 BSP_CAN_Status_t FiveControl_LocalTrajectoryBegin(unsigned points);
+BSP_CAN_Status_t FiveControl_LocalTrajectoryBeginProgram(unsigned points,const FiveTrajectory_Program *program);
 void FiveControl_LocalTrajectoryStep(const FiveTrajectory_Point *points);
 bool FiveControl_LocalTrajectoryOwned(void);
 BSP_CAN_Status_t FiveControl_Drag(void); /* Select healthy manual idle; idempotent, no enable. */

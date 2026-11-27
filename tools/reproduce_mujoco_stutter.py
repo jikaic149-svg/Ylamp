@@ -268,7 +268,7 @@ def main():
     assert sha(DEFAULT_NATIVE) == plan["native_library_sha256"]
     commit = audit["actual_commit"]
     curve = RuckigTrajectory(commit["origin_deg"], plan["points"],
-        origin_velocity_rad_s=commit["origin_velocity_rad_s"])
+        origin_velocity_rad_s=commit["origin_velocity_rad_s"],program=plan.get("program"))
     assert curve.knot_ms == commit["knot_ms"] and curve.duration_ms == commit["duration_ms"]
     native, library, sources = build_native(out)
     info = np.zeros((5, 10))

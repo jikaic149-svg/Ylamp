@@ -58,8 +58,8 @@ extern "C" {
  * (u32 relative_ms, 5*f32 software deg, 5*f32 rad/s, 5*f32 rad/s^2).
  * START: u32 plan_id, u32 checksum. Plan ID is the accepted BEGIN write ID.
  * See README for replies. QUERY never mutates or refreshes a write. */
-#define MOTOR_MOTION_BUNDLE_VERSION 0x594C4202UL
-#define MOTOR_LOOKAROUND_VERSION 0x594C5001UL
+#define MOTOR_MOTION_BUNDLE_VERSION 0x594C4203UL
+#define MOTOR_LOOKAROUND_VERSION 0x594C5002UL
 enum {
     MOTOR_USB_TRAJ_BEGIN=0x18, MOTOR_USB_TRAJ_POINT=0x19,
     MOTOR_USB_TRAJ_START=0x1A, MOTOR_USB_MOTION_QUERY=0x1B,
@@ -82,7 +82,13 @@ enum {
      * Reply prefix, rc/u8 length/2 reserved, u32 offset, <=224 bytes padded
      * to 224. No addressing outside the dedicated partition. */
     MOTOR_USB_PRESET_READ=0x20, MOTOR_USB_PRESET_DATA=0xA0,
-    MOTOR_USB_PRESET_READ_LEN=16, MOTOR_USB_PRESET_DATA_LEN=244
+    MOTOR_USB_PRESET_READ_LEN=16, MOTOR_USB_PRESET_DATA_LEN=244,
+    /* Explicit common-progress BEGIN: original 17B BEGIN + 44B LE program.
+     * Original BEGIN/POINT/RPC remain byte-compatible. Both program kinds
+     * use the existing POINT/START and ACK types, sequence and no-replay rules.
+     * FNV binds nonzero program bytes BEFORE all canonical point bytes. */
+    MOTOR_USB_TRAJ_PROGRAM=0x21, MOTOR_USB_PRESET_PROGRAM=0x22,
+    MOTOR_USB_PROGRAM_LEN=61
 };
 /* Read-only op16/value0: scope0/field250=capability; scope0 fields16 flags,
  * 17 committed sequence,18 errors,19 boot-local successful writes,

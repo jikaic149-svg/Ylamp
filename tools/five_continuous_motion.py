@@ -47,8 +47,8 @@ def make_points(reference, origin_deg, time_scale=2., prepare_ms=6000):
     return normalize_points(points)
 
 
-def check_curve(origin, points, geometry, velocity=None):
-    curve = RuckigTrajectory(origin,points,origin_velocity_rad_s=velocity)
+def check_curve(origin, points, geometry, velocity=None,program=None):
+    curve = RuckigTrajectory(origin,points,origin_velocity_rad_s=velocity,program=program)
     times = np.arange(0,curve.duration_ms+1,2)*.001
     q,v,a = curve.sample(times)
     velocity_ceiling=np.maximum(curve.limits[:,0],
@@ -182,20 +182,22 @@ def execute(directory):
             owned,success,failure = False,False,None
             try:
                 job = pool.submit(check_curve,origin,plan["points"],geometry,
-                                  [axis["velocity_rad_s"] for axis in initial["telemetry"]["joints"]])
+                                  [axis["velocity_rad_s"] for axis in initial["telemetry"]["joints"]],
+                                  plan.get("program"))
                 while not job.done():
                     board.pump();display.pump()
                     if display.stop:
                         raise RuntimeError("Cancelled before upload")
                 note(stage="precommit_check",**job.result())
                 drain_observation(board)
-                points = board.trajectory_upload(plan["points"])
+                points = board.trajectory_upload(plan["points"],program=plan.get("program"))
                 note(stage="upload_verified",count=len(points),checksum=trajectory_hash(points))
                 drain_observation(board)
                 owned = committing = True  # A lost commit ACK may still mean motion.
                 active = board.trajectory_start()
                 curve = RuckigTrajectory(active["origin_deg"],points,
-                                        origin_velocity_rad_s=active["origin_velocity_rad_s"])
+                                        origin_velocity_rad_s=active["origin_velocity_rad_s"],
+                                        program=plan.get("program"))
                 if (active["checksum"] != plan["checksum"] or
                         active["duration_ms"] != curve.duration_ms or
                         active["knot_ms"] != curve.knot_ms):

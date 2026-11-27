@@ -18,7 +18,9 @@ void LookaroundStore_Init(void);
 void LookaroundStore_Run(uint32_t now_ms);
 const LookaroundStore_Status *LookaroundStore_StatusNow(void);
 const FiveTrajectory_Point *LookaroundStore_Points(unsigned *count);
+const FiveTrajectory_Program *LookaroundStore_Program(void);
 bool LookaroundStore_Begin(unsigned count);
+bool LookaroundStore_BeginProgram(unsigned count,const FiveTrajectory_Program *program);
 bool LookaroundStore_Append(unsigned index,const uint8_t bytes[64]);
 bool LookaroundStore_Save(uint32_t checksum);
 /* Read-only backup of this partition only; false while another chip owner is

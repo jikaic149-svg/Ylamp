@@ -8,7 +8,60 @@ import struct
 
 FIELDS = ("position_deg", "velocity_rad_s", "acceleration_rad_s2")
 CAPACITY = 32
-DEFAULT_NATIVE = Path(__file__).resolve().parents[1]/"build/v12-lookaround-relative-host-20261127/libfive_ruckig_native.dll"
+DEFAULT_NATIVE = Path(__file__).resolve().parents[1]/"build/v12-common-progress-host-20261127/libfive_ruckig_native.dll"
+PROGRAM_FIELDS = ("amplitude_rad", "velocity_rad_s", "acceleration_rad_s2", "jerk_rad_s3", "half_window_s")
+
+
+def normalize_program(program=None):
+    if program is None:
+        program = dict(kind=0, cycles=0, amplitude_rad=[0]*5, velocity_rad_s=0,
+                       acceleration_rad_s2=0, jerk_rad_s3=0, half_window_s=0)
+    kind, cycles = program["kind"], program["cycles"]
+    if (type(kind) is not int or kind not in (0, 1) or type(cycles) is not int or
+            not (1 <= cycles <= 32 if kind else cycles == 0)):
+        raise ValueError("Invalid explicit trajectory program kind/cycles")
+    values = list(program["amplitude_rad"])+[program[key] for key in PROGRAM_FIELDS[1:]]
+    if len(values) != 9 or not all(math.isfinite(float(v)) for v in values):
+        raise ValueError("Expected finite program SI values")
+    try:
+        values = list(struct.unpack("<9f", struct.pack("<9f", *values)))
+    except (OverflowError, struct.error) as exc:
+        raise ValueError("Program does not fit float32") from exc
+    if not all(map(math.isfinite, values)) or (kind and (min(values[5:]) <= 0 or values[8] > 1)):
+        raise ValueError("Invalid finite planning parameters")
+    if not kind and any(values):
+        raise ValueError("Legacy program must be entirely zero")
+    return dict(kind=kind, cycles=cycles, amplitude_rad=values[:5],
+                **dict(zip(PROGRAM_FIELDS[1:], values[5:])))
+
+
+def pack_program(program=None):
+    p = normalize_program(program)
+    return struct.pack("<II9f", p["kind"], p["cycles"], *p["amplitude_rad"],
+                       *(p[key] for key in PROGRAM_FIELDS[1:]))
+
+
+def unpack_program(data):
+    if len(data) != 44:
+        raise ValueError("Expected canonical 44-byte trajectory program")
+    kind, cycles, *values = struct.unpack("<II9f", data)
+    return normalize_program(dict(kind=kind, cycles=cycles, amplitude_rad=values[:5],
+        **dict(zip(PROGRAM_FIELDS[1:], values[5:]))))
+
+
+def default_program(library=DEFAULT_NATIVE):
+    """Read the compiled config defaults, not a duplicated Python tuning table."""
+    directory = os.add_dll_directory("C:/msys64/ucrt64/bin") if os.name == "nt" else None
+    try:
+        dll = ct.CDLL(str(Path(library).resolve()))
+        dll.FiveRuckig_DefaultProgram.argtypes = [ct.POINTER(ct.c_uint8)]
+        dll.FiveRuckig_DefaultProgram.restype = None
+        data = (ct.c_uint8*44)()
+        dll.FiveRuckig_DefaultProgram(data)
+        return unpack_program(bytes(data))
+    finally:
+        if directory is not None:
+            directory.close()
 
 
 def reference_friction(q_cad_rad, velocity_rad_s):
@@ -92,8 +145,12 @@ def relative_points(points, origin_deg):
         zip(origin,p["position_deg"],first)]) for p in points])
 
 
-def trajectory_hash(points):
+def trajectory_hash(points, program=None):
     value = 2166136261
+    p = normalize_program(program)
+    if p["kind"]:
+        for byte in pack_program(p):
+            value = ((value ^ byte)*16777619) & 0xffffffff
     for point in normalize_points(points):
         for byte in pack_point(point):
             value = ((value ^ byte)*16777619) & 0xffffffff
@@ -104,16 +161,23 @@ class _Point(ct.Structure):
     _fields_ = [("at_ms",ct.c_uint32)]+[(name,ct.c_float*5) for name in FIELDS]
 
 
+class _Program(ct.Structure):
+    _fields_ = [("kind", ct.c_uint32), ("cycles", ct.c_uint32),
+                ("amplitude_rad", ct.c_float*5)]+[(name, ct.c_float) for name in PROGRAM_FIELDS[1:]]
+
+
 class RuckigTrajectory:
     """Native SAME Mode/config/Ruckig as MCU. Quantized only to its 1ms clock.
 
     One caller-owned profile set per object, no shared mutable planner. Building
     this library never enables a motor; a plan object never opens a USB/SWD link.
     """
-    def __init__(self, origin_deg, points, library=DEFAULT_NATIVE, origin_velocity_rad_s=None):
+    def __init__(self, origin_deg, points, library=DEFAULT_NATIVE, origin_velocity_rad_s=None,
+                 program=None):
         import numpy as np
         self.np = np
         self.points = normalize_points(points)
+        self.program = normalize_program(program)
         origin = np.asarray(origin_deg, float)
         if origin.shape != (5,) or not np.isfinite(origin).all():
             raise ValueError("Expected finite captured origin")
@@ -142,8 +206,22 @@ class RuckigTrajectory:
             for name in FIELDS:
                 getattr(target,name)[:]=p[name]
         duration=ct.c_uint32();knots=(ct.c_uint32*CAPACITY)()
-        if not self.dll.FiveRuckig_Prepare(self.state,(ct.c_double*5)(*origin),
-                (ct.c_double*5)(*velocity),data,len(data),ct.byref(duration),knots):
+        arguments = [self.state, (ct.c_double*5)(*origin), (ct.c_double*5)(*velocity), data, len(data)]
+        if self.program["kind"]:
+            if not hasattr(self.dll, "FiveRuckig_ProgramVersion"):
+                raise ValueError("Native library lacks common-progress support")
+            self.dll.FiveRuckig_ProgramVersion.restype = ct.c_uint32
+            if self.dll.FiveRuckig_ProgramVersion() != 0x594c5303:
+                raise ValueError("Native program ABI mismatch")
+            native_program = _Program.from_buffer_copy(pack_program(self.program))
+            self.dll.FiveRuckig_PrepareProgram.argtypes = [
+                ct.c_void_p, dp, dp, ct.POINTER(_Point), ct.c_uint, ct.POINTER(_Program), up, up]
+            self.dll.FiveRuckig_PrepareProgram.restype = ct.c_bool
+            function = self.dll.FiveRuckig_PrepareProgram
+            arguments.append(ct.byref(native_program))
+        else:
+            function = self.dll.FiveRuckig_Prepare
+        if not function(*arguments, ct.byref(duration), knots):
             raise ValueError("Ruckig state/limits/travel infeasible; no motion")
         self.duration_ms=duration.value
         self.knot_ms=list(knots)[:len(data)]

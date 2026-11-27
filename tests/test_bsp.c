@@ -30,12 +30,15 @@ static USART_TypeDef uart_instances[10];
 /* Task/ownership fixture only; real NOR persistence is tested separately. */
 static FiveTrajectory_Point lookaround_fixture[FIVE_TRAJECTORY_CAPACITY];
 static bool lookaround_loaded=true;
+static unsigned lookaround_count=FIVE_TRAJECTORY_CAPACITY;
 const FiveTrajectory_Point *LookaroundStore_Points(unsigned *count)
 {
-    if (count) { *count=FIVE_TRAJECTORY_CAPACITY; }
+    if (count) { *count=lookaround_count; }
     return lookaround_loaded ? lookaround_fixture : NULL;
 }
 void LookaroundStore_Run(uint32_t now) { (void)now; }
+static FiveTrajectory_Program lookaround_program;
+const FiveTrajectory_Program *LookaroundStore_Program(void) { return &lookaround_program; }
 
 static unsigned gpio_writes, gpio_high_writes;
 static HAL_StatusTypeDef can_config_result = HAL_OK, can_start_result = HAL_OK;

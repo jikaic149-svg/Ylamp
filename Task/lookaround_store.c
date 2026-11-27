@@ -7,7 +7,7 @@
 
 #define MAGIC 0x594c5031U
 #define COMMIT 0x434f4d54U
-enum { HEADER=64, IMAGE=HEADER+64*FIVE_TRAJECTORY_CAPACITY };
+enum { HEADER=64, PROGRAM_HEADER=128, IMAGE=PROGRAM_HEADER+64*FIVE_TRAJECTORY_CAPACITY };
 enum { IDLE, ACQUIRE, ERASE_WAIT, PROGRAM, VERIFY_BODY, COMMIT_WAIT, VERIFY_COMMIT, FAILED };
 _Static_assert((unsigned)IMAGE<=(unsigned)W25Q64_SECTOR,"preset fits one sector");
 _Static_assert(FIVE_LOOKAROUND_BYTES==2*W25Q64_SECTOR &&
@@ -15,6 +15,7 @@ _Static_assert(FIVE_LOOKAROUND_BYTES==2*W25Q64_SECTOR &&
 static struct {
     LookaroundStore_Status s;
     FiveTrajectory_Point points[FIVE_TRAJECTORY_CAPACITY];
+    FiveTrajectory_Program program,staged_program;
     uint8_t image[IMAGE];
     uint32_t signature,operation_at,previous_ms;
     unsigned active,destination,phase,cursor;
@@ -50,7 +51,9 @@ static uint32_t signature(void)
     return value;
 }
 static uint32_t base(unsigned slot) { return FIVE_LOOKAROUND_BASE+slot*W25Q64_SECTOR; }
-static unsigned image_size(void) { return HEADER+64*p.s.expected; }
+static unsigned header_size(const uint8_t *b) { return get32(b+4)==2 ? PROGRAM_HEADER : HEADER; }
+static unsigned staged_header(void) { return p.staged_program.kind ? PROGRAM_HEADER : HEADER; }
+static unsigned image_size(void) { return header_size(p.image)+64*p.s.expected; }
 static void failure(void)
 {
     p.s.flags=(p.s.flags&~(LOOKAROUND_SAVING|LOOKAROUND_UPLOADING))|LOOKAROUND_IO_ERROR;
@@ -58,27 +61,42 @@ static void failure(void)
 }
 static bool header_valid(const uint8_t *b)
 {
-    return get32(b)==MAGIC && get32(b+4)==1 && get32(b+12)>0 &&
+    const uint32_t version=get32(b+4);
+    if (!(get32(b)==MAGIC && (version==1 || version==2) && get32(b+12)>0 &&
         get32(b+12)<=FIVE_TRAJECTORY_CAPACITY && get32(b+16)==64*get32(b+12) &&
-        get32(b+28)==p.signature && get32(b+56)==crc(b,56);
+        get32(b+28)==p.signature && get32(b+56)==crc(b,56))) { return false; }
+    if (version==2) {
+        FiveTrajectory_Program program;FiveTrajectory_DecodeProgram(&program,b+64);
+        return get32(b+32)==PROGRAM_HEADER && get32(b+36)==crc(b+64,44) &&
+            get32(b+40)==44 && program.kind==FIVE_TRAJECTORY_COMMON_PROGRESS &&
+            FiveTrajectory_ValidateProgram(&program);
+    }
+    return true;
 }
 static bool body_valid(const uint8_t *b)
 {
     const unsigned count=get32(b+12);
+    const unsigned header=header_size(b);
+    FiveTrajectory_Program program={0};
+    if (header==PROGRAM_HEADER) { FiveTrajectory_DecodeProgram(&program,b+64); }
+    uint32_t checksum=FiveTrajectory_ProgramHash(&program);
     uint32_t previous=0;
     for (unsigned i=0;i<count;++i) {
-        FiveTrajectory_Point point;FiveTrajectory_DecodePoint(&point,b+HEADER+64*i);
+        FiveTrajectory_Point point;FiveTrajectory_DecodePoint(&point,b+header+64*i);
         if (!FiveTrajectory_ValidatePoint(&point,previous,i+1==count)) { return false; }
         previous=point.at_ms;
+        checksum=hash(checksum,b+header+64*i,64);
     }
-    return get32(b+20)==crc(b+HEADER,64*count) &&
-        get32(b+24)==hash(2166136261U,b+HEADER,64*count);
+    return get32(b+20)==crc(b+header,64*count) && get32(b+24)==checksum;
 }
 static void publish(void)
 {
     p.s.count=get32(p.image+12);p.s.sequence=get32(p.image+8);p.s.checksum=get32(p.image+24);
+    memset(&p.program,0,sizeof p.program);
+    const unsigned header=header_size(p.image);
+    if (header==PROGRAM_HEADER) { FiveTrajectory_DecodeProgram(&p.program,p.image+64); }
     for (unsigned i=0;i<p.s.count;++i) {
-        FiveTrajectory_DecodePoint(&p.points[i],p.image+HEADER+64*i);
+        FiveTrajectory_DecodePoint(&p.points[i],p.image+header+64*i);
     }
     p.s.flags|=LOOKAROUND_LOADED;
 }
@@ -88,6 +106,10 @@ const FiveTrajectory_Point *LookaroundStore_Points(unsigned *count)
     if (count) { *count=p.s.count; }
     return (p.s.flags&LOOKAROUND_LOADED) && !(p.s.flags&LOOKAROUND_SAVING) ? p.points : NULL;
 }
+const FiveTrajectory_Program *LookaroundStore_Program(void)
+{
+    return (p.s.flags&LOOKAROUND_LOADED) && !(p.s.flags&LOOKAROUND_SAVING) ? &p.program : NULL;
+}
 void LookaroundStore_Init(void)
 {
     if (p.initialized) { return; }
@@ -95,11 +117,11 @@ void LookaroundStore_Init(void)
     if (!W25Q64_Init()) { p.s.flags=LOOKAROUND_NO_CHIP;return; }
     bool found=false;
     for (unsigned slot=0;slot<2;++slot) {
-        uint8_t block[256],header[HEADER];
+        uint8_t block[256],header[PROGRAM_HEADER];
         bool blank=true;
         for (unsigned at=0;at<W25Q64_SECTOR;at+=sizeof block) {
             if (!W25Q64_Read(base(slot)+at,block,sizeof block)) { failure();return; }
-            if (!at) { memcpy(header,block,HEADER); }
+            if (!at) { memcpy(header,block,sizeof header); }
             for (unsigned i=0;i<sizeof block;++i) { if (block[i]!=0xffU) { blank=false; } }
         }
         p.blank[slot]=blank;
@@ -108,9 +130,10 @@ void LookaroundStore_Init(void)
         p.owned[slot]=header_valid(header);
         if (!blank && !p.owned[slot]) { p.s.flags|=LOOKAROUND_FOREIGN; }
         if (!p.owned[slot] || get32(header+60)!=COMMIT) { continue; }
-        memcpy(p.image,header,HEADER);
-        const unsigned size=HEADER+get32(header+16);
-        for (unsigned at=HEADER;at<size;) {
+        const unsigned prefix=header_size(header);
+        memcpy(p.image,header,prefix);
+        const unsigned size=prefix+get32(header+16);
+        for (unsigned at=prefix;at<size;) {
             const unsigned n=size-at>256 ? 256 : size-at;
             if (!W25Q64_Read(base(slot)+at,p.image+at,(uint16_t)n)) { failure();return; }
             at+=n;
@@ -126,12 +149,20 @@ void LookaroundStore_ResetForTest(void) { memset(&p,0,sizeof p);W25Q64_ResetLock
 #endif
 bool LookaroundStore_Begin(unsigned count)
 {
+    const FiveTrajectory_Program legacy={0};
+    return LookaroundStore_BeginProgram(count,&legacy);
+}
+bool LookaroundStore_BeginProgram(unsigned count,const FiveTrajectory_Program *program)
+{
     if (!(p.s.flags&LOOKAROUND_READY) || (p.s.flags&LOOKAROUND_IO_ERROR) ||
-        p.phase!=IDLE || !count || count>FIVE_TRAJECTORY_CAPACITY) { return false; }
+        p.phase!=IDLE || !count || count>FIVE_TRAJECTORY_CAPACITY ||
+        !FiveTrajectory_ValidateProgram(program) || (program->kind && count<2)) { return false; }
     if (p.s.flags&LOOKAROUND_LOADED) { p.destination=1U-p.active; }
     else { p.destination=p.blank[0] || p.owned[0] ? 0 : 1; }
     if (!p.blank[p.destination] && !p.owned[p.destination]) { return false; }
-    p.s.expected=count;p.s.staged_count=0;p.s.staged_checksum=2166136261U;p.previous_ms=0;
+    p.staged_program=*program;
+    p.s.expected=count;p.s.staged_count=0;p.s.staged_checksum=FiveTrajectory_ProgramHash(program);
+    p.previous_ms=0;
     p.s.flags|=LOOKAROUND_UPLOADING;memset(p.image,0xff,sizeof p.image);return true;
 }
 bool LookaroundStore_Append(unsigned index,const uint8_t bytes[64])
@@ -140,7 +171,7 @@ bool LookaroundStore_Append(unsigned index,const uint8_t bytes[64])
         index>=p.s.expected || !bytes) { return false; }
     FiveTrajectory_Point point;FiveTrajectory_DecodePoint(&point,bytes);
     if (!FiveTrajectory_ValidatePoint(&point,p.previous_ms,index+1==p.s.expected)) { return false; }
-    memcpy(p.image+HEADER+64*index,bytes,64);p.previous_ms=point.at_ms;
+    memcpy(p.image+staged_header()+64*index,bytes,64);p.previous_ms=point.at_ms;
     p.s.staged_checksum=hash(p.s.staged_checksum,bytes,64);++p.s.staged_count;return true;
 }
 void LookaroundStore_CancelUpload(void)
@@ -153,10 +184,18 @@ bool LookaroundStore_Save(uint32_t checksum)
 {
     if (!(p.s.flags&LOOKAROUND_UPLOADING) || p.s.staged_count!=p.s.expected ||
         checksum!=p.s.staged_checksum) { return false; }
-    put32(p.image,MAGIC);put32(p.image+4,1);put32(p.image+8,p.s.sequence+1);
+    const unsigned header=staged_header();
+    put32(p.image,MAGIC);put32(p.image+4,p.staged_program.kind ? 2U : 1U);
+    put32(p.image+8,p.s.sequence+1);
     put32(p.image+12,p.s.expected);put32(p.image+16,64*p.s.expected);
-    put32(p.image+20,crc(p.image+HEADER,64*p.s.expected));
-    put32(p.image+24,checksum);put32(p.image+28,p.signature);put32(p.image+56,crc(p.image,56));
+    put32(p.image+20,crc(p.image+header,64*p.s.expected));
+    put32(p.image+24,checksum);put32(p.image+28,p.signature);
+    if (p.staged_program.kind) {
+        FiveTrajectory_EncodeProgram(p.image+64,&p.staged_program);
+        put32(p.image+32,PROGRAM_HEADER);put32(p.image+36,crc(p.image+64,44));
+        put32(p.image+40,44);
+    }
+    put32(p.image+56,crc(p.image,56));
     p.s.flags=(p.s.flags&~LOOKAROUND_UPLOADING)|LOOKAROUND_SAVING;
     p.phase=ACQUIRE;p.cursor=0;return true;
 }

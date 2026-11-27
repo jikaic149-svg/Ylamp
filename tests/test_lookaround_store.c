@@ -135,8 +135,70 @@ static void foreign(void)
     empty();nor[0]=0x12;nor[4096]=0x34;reboot();
     assert(!LookaroundStore_Begin(32) && !programs && !erases);
 }
+static uint32_t upload_common(void)
+{
+    static FiveTrajectory_State curve;
+    const FiveTrajectory_Program program=g_five_trajectory_common_default;
+    const float anchor[]={129.85205f,7.134474f,8.379635f,116.737907f,4.294864f};
+    FiveMIT_State measured={0};
+    FiveTrajectory_Point point={.at_ms=2};
+    memcpy(point.position_deg,anchor,sizeof anchor);
+    for (unsigned i=0;i<5;++i) { measured.software_deg[i]=anchor[i]; }
+    FiveTrajectory_Cancel(&curve);
+    assert(FiveTrajectory_BeginProgram(&curve,2,&program));
+    assert(FiveTrajectory_AppendPoint(&curve,&point));point.at_ms=14212;
+    assert(FiveTrajectory_AppendPoint(&curve,&point) && FiveTrajectory_PrepareStart(&curve,&measured));
+    assert(FiveTrajectory_Start(&curve,0) && LookaroundStore_BeginProgram(32,&program));
+    uint32_t checksum=FiveTrajectory_ProgramHash(&program);
+    for (unsigned i=0;i<32;++i) {
+        point.at_ms=2+(14210*i+15)/31;
+        if (i) {
+            FiveMIT_Reference r;assert(FiveTrajectory_Sample(&curve,point.at_ms,&r));
+            for (unsigned j=0;j<5;++j) {
+                point.position_deg[j]=(float)r.position_deg[j];
+                point.velocity_rad_s[j]=r.velocity_rad_s[j];
+                point.acceleration_rad_s2[j]=r.acceleration_rad_s2[j];
+            }
+        }
+        uint8_t bytes[64];FiveTrajectory_EncodePoint(bytes,&point);
+        for (unsigned k=0;k<64;++k) { checksum=(checksum^bytes[k])*16777619U; }
+        assert(LookaroundStore_Append(i,bytes));
+    }
+    assert(LookaroundStore_Save(checksum));FiveTrajectory_Cancel(&curve);return checksum;
+}
+static void common_persistence(void)
+{
+    empty();upload(0);complete(1);
+    uint8_t old[sizeof nor];memcpy(old,nor,sizeof nor);
+    const uint32_t checksum=upload_common();complete(2);reboot();
+    assert(LookaroundStore_StatusNow()->checksum==checksum);
+    assert(!memcmp(LookaroundStore_Program(),&g_five_trajectory_common_default,
+                   sizeof(FiveTrajectory_Program)));
+    /* Flash -> decode -> the actual shared Mode, not a reimplemented mock. */
+    static FiveTrajectory_State mode;
+    unsigned count;const FiveTrajectory_Point *points=LookaroundStore_Points(&count);
+    assert(FiveTrajectory_BeginProgram(&mode,count,LookaroundStore_Program()));
+    for (unsigned i=0;i<count;++i) { assert(FiveTrajectory_AppendPoint(&mode,points+i)); }
+    FiveMIT_State measured={0};
+    for (unsigned i=0;i<5;++i) { measured.software_deg[i]=points[0].position_deg[i]; }
+    assert(FiveTrajectory_PrepareStart(&mode,&measured) && FiveTrajectory_Start(&mode,0));
+    assert(FiveTrajectory_StatusNow(&mode).checksum==checksum);
+    FiveMIT_Reference reference;assert(FiveTrajectory_Sample(&mode,900,&reference));
+    assert(reference.velocity_rad_s[0]>.5f);FiveTrajectory_Cancel(&mode);
+    nor[4096+64]^=1;reboot(); /* Program CRC damage falls back to the old v1 slot. */
+    assert(LookaroundStore_StatusNow()->sequence==1 && !LookaroundStore_Program()->kind);
+    for (unsigned cut=0;cut<45;++cut) {
+        memcpy(nor,old,sizeof nor);reboot();
+        upload_common();
+        for (unsigned i=0;i<cut;++i) { LookaroundStore_Run(test_tick+=2); }
+        reboot();
+        const unsigned sequence=LookaroundStore_StatusNow()->sequence;
+        assert(sequence==1 || sequence==2);
+        assert(LookaroundStore_Program()->kind==(sequence==2 ? 1U : 0U));
+    }
+}
 int main(void)
 {
-    persistence();interrupted();foreign();
+    persistence();interrupted();foreign();common_persistence();
     puts("PASS: W25Q64 32-point CRC/commit/readback/reboot, foreign partition, torn writes, chip ownership");
 }

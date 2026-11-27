@@ -12,6 +12,27 @@
 FDCAN_HandleTypeDef hfdcan1{},hfdcan2{};
 EXPORT std::size_t FiveRuckig_StateBytes() { return sizeof(FiveTrajectory_State); }
 EXPORT uint32_t FiveRuckig_Version() { return FIVE_TRAJECTORY_VERSION; }
+EXPORT uint32_t FiveRuckig_ProgramVersion() { return FIVE_TRAJECTORY_PROGRAM_VERSION; }
+EXPORT void FiveRuckig_DefaultProgram(uint8_t bytes[44])
+{ FiveTrajectory_EncodeProgram(bytes,&g_five_trajectory_common_default); }
+EXPORT bool FiveRuckig_PrepareProgram(void *memory,const double origin[5],const double velocity[5],
+    const FiveTrajectory_Point *points,unsigned count,const FiveTrajectory_Program *program,
+    uint32_t *duration,uint32_t *knots)
+{
+    if (!memory || !origin || !velocity || !points || !duration || !knots ||
+        !FiveTrajectory_ValidateProgram(program)) { return false; }
+    auto *s=static_cast<FiveTrajectory_State *>(memory);
+    if (!FiveTrajectory_BeginProgram(s,count,program)) { return false; }
+    for (unsigned k=0;k<count;++k) {
+        if (!FiveTrajectory_AppendPoint(s,points+k)) { return false; }
+    }
+    FiveMIT_State x{};std::memcpy(x.software_deg,origin,sizeof x.software_deg);
+    for (unsigned i=0;i<5;++i) { x.velocity_rad_s[i]=static_cast<float>(velocity[i]); }
+    if (!FiveTrajectory_PrepareStart(s,&x) || !FiveTrajectory_Start(s,0)) { return false; }
+    const auto status=FiveTrajectory_StatusNow(s);
+    *duration=status.duration_ms;std::memcpy(knots,status.knot_ms,count*sizeof(uint32_t));
+    return true;
+}
 EXPORT bool FiveRuckig_Prepare(void *memory,const double origin[5],const double velocity[5],
     const FiveTrajectory_Point *points,unsigned count,uint32_t *duration,uint32_t *knots)
 {

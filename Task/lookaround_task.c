@@ -12,7 +12,10 @@ BSP_CAN_Status_t LookaroundTask_Run(bool key_pressed)
         if (s->phase==FIVE_DRAG && !FiveControl_LocalTrajectoryOwned()) {
             unsigned count=0;
             if (!LookaroundStore_Points(&count)) { return BSP_CAN_NOT_READY; }
-            return FiveControl_LocalTrajectoryBegin(count);
+            const FiveTrajectory_Program *program=LookaroundStore_Program();
+            return program && program->kind ?
+                FiveControl_LocalTrajectoryBeginProgram(count,program) :
+                FiveControl_LocalTrajectoryBegin(count);
         }
         return FiveControl_KeyPress();
     }

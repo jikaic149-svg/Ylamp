@@ -1,6 +1,7 @@
 #include "five_trajectory.h"
 #include "five_workspace.h"
 #include "motor_config.h"
+#include "../Algorithm/common_progress.hpp"
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -11,12 +12,19 @@ namespace {
 constexpr double rad=.01745329251994329577;
 constexpr unsigned all_components=(1U<<15)-1U;
 using Profile=ruckig::Trajectory<5>;
-struct Engine {
+struct LegacyEngine {
     ruckig::Ruckig<5> planner{.002};
     ruckig::InputParameter<5> input;
     std::array<Profile,FIVE_TRAJECTORY_CAPACITY> segments;
 };
+struct CruiseEngine { CommonProgress curve; };
+union Engine {
+    LegacyEngine legacy;
+    CruiseEngine cruise;
+    Engine() {} ~Engine() {}
+};
 static_assert(sizeof(Engine)<=sizeof(FiveTrajectory_State::engine));
+static_assert(sizeof(FiveTrajectory_State)<=128*1024,"bounded AXI trajectory state");
 static_assert(alignof(Engine)<=alignof(FiveTrajectory_State));
 Engine& engine(FiveTrajectory_State *s)
 {
@@ -60,7 +68,7 @@ bool valid_point(const FiveTrajectory_Point& p)
 bool calculate(FiveTrajectory_State *s,const FiveTrajectory_Point& a,
                const FiveTrajectory_Point& b,unsigned index)
 {
-    auto& e=engine(s);
+    auto& e=engine(s).legacy;
     auto& in=e.input;
     in.control_interface=ruckig::ControlInterface::Position;
     in.synchronization=ruckig::Synchronization::Time;
@@ -103,6 +111,101 @@ bool calculate(FiveTrajectory_State *s,const FiveTrajectory_Point& a,
     s->segment_ms[index]=duration;
     return true;
 }
+bool common_point(const FiveTrajectory_State *s,const FiveTrajectory_Point& p)
+{
+    if (!s->count) {
+        if (p.at_ms!=2) { return false; }
+        for (unsigned i=0;i<5;++i) {
+            if (p.velocity_rad_s[i]!=0 || p.acceleration_rad_s2[i]!=0) { return false; }
+        }
+        return true;
+    }
+    const auto& curve=engine(s).cruise.curve;
+    const auto value=curve.sample(p.at_ms*.001);
+    const uint32_t duration=static_cast<uint32_t>(std::ceil(curve.duration*500))*2U;
+    if (p.at_ms>duration || (s->count+1==s->expected && p.at_ms!=duration)) { return false; }
+    for (unsigned i=0;i<5;++i) {
+        const double ratio=2*s->program.amplitude_rad[i];
+        if (std::abs(p.position_deg[i]-(s->points[0].position_deg[i]+ratio*value[0]/rad))>1e-4 ||
+            std::abs(p.velocity_rad_s[i]-ratio*value[1])>2e-6 ||
+            std::abs(p.acceleration_rad_s2[i]-ratio*value[2])>2e-5) { return false; }
+    }
+    return true;
+}
+/* Septic endpoint correction captures actual v0 without a rest-speed gate:
+ * f=u-20u^4+45u^5-36u^6+10u^7, correction=v0*T*f(t/T).
+ * q/v/a/j corrections are zero at the entry end. Convex-hull bounds from
+ * 32-way Bernstein subdivision are rounded OUTWARDS below; tests reproduce
+ * them. Do not substitute a clipped/zeroed measured velocity. */
+constexpr double correction_q=.227,correction_v=1.,correction_a=5.034,correction_j=26.645;
+bool common_start(FiveTrajectory_State *s,const FiveTrajectory_Point& origin)
+{
+    const auto& curve=engine(s).cruise.curve;
+    const auto& p=s->program;
+    const double entry=curve.entry_duration;
+    double from[5],to[5],lo[5],hi[5];
+    bool any=false;
+    for (unsigned i=0;i<5;++i) {
+        const double ratio=std::abs(2*p.amplitude_rad[i]),v0=std::abs(origin.velocity_rad_s[i]);
+        const auto& limit=g_five_trajectory_limits[i];
+        const double cruise=ratio*curve.cruise_velocity;
+        if ((ratio>0 && cruise<g_five_trajectory_cruise_floor_rad_s) ||
+            cruise+correction_v*v0>limit.velocity_rad_s ||
+            ratio*curve.peak_acceleration>limit.acceleration_rad_s2 ||
+            ratio*curve.entry_acceleration_bound(p.velocity_rad_s,p.acceleration_rad_s2,p.jerk_rad_s3)+
+                correction_a*v0/entry>limit.acceleration_rad_s2 ||
+            ratio*curve.peak_jerk+correction_j*v0/(entry*entry)>limit.jerk_rad_s3) { return false; }
+        any|=ratio>0;
+        from[i]=to[i]=origin.position_deg[i];
+        const double margin=(std::abs(p.amplitude_rad[i])+correction_q*v0*entry)/rad;
+        lo[i]=from[i]-margin;hi[i]=from[i]+margin;
+    }
+    return any && FiveWorkspace_TrajectoryBounds(from,to,lo,hi);
+}
+}
+
+void FiveTrajectory_EncodeProgram(uint8_t bytes[44],const FiveTrajectory_Program *p)
+{
+    uint32_t words[11]={p->kind,p->cycles};
+    const float fields[]={p->amplitude_rad[0],p->amplitude_rad[1],p->amplitude_rad[2],
+        p->amplitude_rad[3],p->amplitude_rad[4],p->velocity_rad_s,p->acceleration_rad_s2,
+        p->jerk_rad_s3,p->half_window_s};
+    for (unsigned i=0;i<9;++i) { std::memcpy(words+2+i,fields+i,4); }
+    for (unsigned i=0;i<44;++i) { bytes[i]=static_cast<uint8_t>(words[i/4]>>(8*(i%4))); }
+}
+void FiveTrajectory_DecodeProgram(FiveTrajectory_Program *p,const uint8_t bytes[44])
+{
+    uint32_t words[11]{};
+    for (unsigned i=0;i<44;++i) { words[i/4]|=static_cast<uint32_t>(bytes[i])<<(8*(i%4)); }
+    p->kind=words[0];p->cycles=words[1];
+    float fields[9];for (unsigned i=0;i<9;++i) { std::memcpy(fields+i,words+2+i,4); }
+    std::memcpy(p->amplitude_rad,fields,20);p->velocity_rad_s=fields[5];
+    p->acceleration_rad_s2=fields[6];p->jerk_rad_s3=fields[7];p->half_window_s=fields[8];
+}
+bool FiveTrajectory_ValidateProgram(const FiveTrajectory_Program *p)
+{
+    if (!p || p->kind>FIVE_TRAJECTORY_COMMON_PROGRESS) { return false; }
+    uint8_t bytes[44];FiveTrajectory_EncodeProgram(bytes,p);
+    if (!p->kind) {
+        for (uint8_t byte:bytes) { if (byte) { return false; } }
+        return true;
+    }
+    if (!p->cycles || p->cycles>32) { return false; }
+    const float values[]={p->amplitude_rad[0],p->amplitude_rad[1],p->amplitude_rad[2],
+        p->amplitude_rad[3],p->amplitude_rad[4],p->velocity_rad_s,p->acceleration_rad_s2,
+        p->jerk_rad_s3,p->half_window_s};
+    for (float value:values) { if (!std::isfinite(value)) { return false; } }
+    return p->velocity_rad_s>0 && p->acceleration_rad_s2>0 && p->jerk_rad_s3>0 &&
+        p->half_window_s>0 && p->half_window_s<=1;
+}
+uint32_t FiveTrajectory_ProgramHash(const FiveTrajectory_Program *p)
+{
+    uint32_t h=2166136261U;
+    if (p && p->kind) {
+        uint8_t bytes[44];FiveTrajectory_EncodeProgram(bytes,p);
+        for (uint8_t byte:bytes) { h=(h^byte)*16777619U; }
+    }
+    return h;
 }
 
 void FiveTrajectory_EncodePoint(uint8_t bytes[64],const FiveTrajectory_Point *p)
@@ -153,17 +256,36 @@ void FiveTrajectory_Cancel(FiveTrajectory_State *s)
     if (!s) { return; }
     s->uploading=s->active=s->prepared=false;s->expected=s->count=s->pending_mask=0;
     s->start_ms=s->checksum=s->duration_ms=0;
+    s->program={};
     std::memset(s->segment_ms,0,sizeof s->segment_ms);
 }
 bool FiveTrajectory_Begin(FiveTrajectory_State *s,unsigned count)
 {
-    if (!s || s->active || !count || count>FIVE_TRAJECTORY_CAPACITY) { return false; }
+    const FiveTrajectory_Program legacy{};
+    return FiveTrajectory_BeginProgram(s,count,&legacy);
+}
+bool FiveTrajectory_BeginProgram(FiveTrajectory_State *s,unsigned count,const FiveTrajectory_Program *p)
+{
+    if (!s || s->active || !count || count>FIVE_TRAJECTORY_CAPACITY ||
+        !FiveTrajectory_ValidateProgram(p) || (p->kind && count<2)) { return false; }
+    const FiveTrajectory_Program requested=*p;p=&requested; /* Allows &state->program. */
     FiveTrajectory_Cancel(s);
-    if (!s->initialized) {
-        ::new (static_cast<void *>(s->engine.bytes)) Engine{};
+    if (!s->initialized || s->engine_kind!=p->kind) {
+        if (s->initialized) {
+            if (s->engine_kind) { engine(s).cruise.~CruiseEngine(); }
+            else { engine(s).legacy.~LegacyEngine(); }
+        } else { ::new (static_cast<void *>(s->engine.bytes)) Engine; }
+        if (p->kind) { ::new (static_cast<void *>(&engine(s).cruise)) CruiseEngine{}; }
+        else { ::new (static_cast<void *>(&engine(s).legacy)) LegacyEngine{}; }
         s->initialized=true;
+        s->engine_kind=p->kind;
     }
-    s->expected=count;s->uploading=true;s->checksum=2166136261U;
+    s->program=*p;
+    if (p->kind && !engine(s).cruise.curve.build(p->velocity_rad_s,p->acceleration_rad_s2,
+            p->jerk_rad_s3,p->half_window_s,p->cycles)) {
+        FiveTrajectory_Cancel(s);return false;
+    }
+    s->expected=count;s->uploading=true;s->checksum=FiveTrajectory_ProgramHash(p);
     return true;
 }
 bool FiveTrajectory_Set(FiveTrajectory_State *s,unsigned axis,unsigned derivative,float value)
@@ -187,7 +309,10 @@ bool FiveTrajectory_AppendPoint(FiveTrajectory_State *s,const FiveTrajectory_Poi
         !FiveTrajectory_ValidatePoint(point,s->count ? s->points[s->count-1].at_ms : 0,
                                       s->count+1==s->expected)) { return false; }
     const FiveTrajectory_Point& next=*point;
-    if (s->count && !calculate(s,s->points[s->count-1],next,s->count)) { return false; }
+    if (s->program.kind) {
+        if (!common_point(s,next)) { return false; }
+        s->segment_ms[s->count]=next.at_ms-(s->count ? s->points[s->count-1].at_ms : 0);
+    } else if (s->count && !calculate(s,s->points[s->count-1],next,s->count)) { return false; }
     s->points[s->count++]=next;s->checksum=point_hash(s->checksum,next);
     s->pending_mask=0;s->prepared=false;
     return true;
@@ -205,7 +330,9 @@ bool FiveTrajectory_PrepareStart(FiveTrajectory_State *s,const FiveMIT_State *x)
         origin.position_deg[i]=static_cast<float>(x->software_deg[i]);
         origin.velocity_rad_s[i]=x->velocity_rad_s[i];
     }
-    if (!calculate(s,origin,s->points[0],0)) { return false; }
+    if (s->program.kind) {
+        if (!common_start(s,origin)) { return false; }
+    } else if (!calculate(s,origin,s->points[0],0)) { return false; }
     uint32_t total=0;
     for (unsigned i=0;i<s->count;++i) { total+=s->segment_ms[i]; }
     if (total>120000U) { return false; }
@@ -226,6 +353,7 @@ FiveTrajectory_Status FiveTrajectory_StatusNow(const FiveTrajectory_State *s)
         out.expected=s->expected;out.count=s->count;out.start_ms=s->start_ms;
         out.duration_ms=s->duration_ms;out.checksum=s->checksum;
         out.uploading=s->uploading;out.active=s->active;
+        out.program=s->program;
         uint32_t elapsed=0;
         for (unsigned i=0;i<s->count;++i) { elapsed+=s->segment_ms[i];out.knot_ms[i]=elapsed; }
         if (s->active) {
@@ -239,6 +367,23 @@ FiveTrajectory_Status FiveTrajectory_StatusNow(const FiveTrajectory_State *s)
 bool FiveTrajectory_Sample(const FiveTrajectory_State *s,uint32_t elapsed,FiveMIT_Reference *out)
 {
     if (!s || !out || !s->active || !s->count) { return false; }
+    if (s->program.kind) {
+        const auto& curve=engine(s).cruise.curve;
+        const double time=elapsed*.001,entry=curve.entry_duration;
+        const auto scalar=curve.sample(time);
+        const double u=std::min(1.,time/entry),u2=u*u,u3=u2*u,u4=u3*u;
+        const double f=u-20*u4+45*u4*u-36*u4*u2+10*u4*u3;
+        const double df=1-80*u3+225*u4-216*u4*u+70*u4*u2;
+        const double ddf=-240*u2+900*u3-1080*u4+420*u4*u;
+        FiveMIT_Reference next{};
+        for (unsigned i=0;i<5;++i) {
+            const double ratio=2*s->program.amplitude_rad[i],v0=s->origin.velocity_rad_s[i];
+            next.position_deg[i]=s->origin.position_deg[i]+(ratio*scalar[0]+v0*entry*f)/rad;
+            next.velocity_rad_s[i]=static_cast<float>(ratio*scalar[1]+v0*df);
+            next.acceleration_rad_s2[i]=static_cast<float>(ratio*scalar[2]+v0*ddf/entry);
+        }
+        *out=next;return true;
+    }
     unsigned index=0;uint32_t start=0;
     while (index+1<s->count && elapsed>start+s->segment_ms[index]) {
         start+=s->segment_ms[index++];
@@ -254,7 +399,7 @@ bool FiveTrajectory_Sample(const FiveTrajectory_State *s,uint32_t elapsed,FiveMI
         }
     } else {
         std::array<double,5> q,v,a;
-        engine(s).segments[index].at_time((elapsed-start)*.001,q,v,a);
+        engine(s).legacy.segments[index].at_time((elapsed-start)*.001,q,v,a);
         for (unsigned i=0;i<5;++i) {
             if (!std::isfinite(q[i]) || !std::isfinite(v[i]) || !std::isfinite(a[i])) { return false; }
             next.position_deg[i]=q[i]/rad;next.velocity_rad_s[i]=static_cast<float>(v[i]);
