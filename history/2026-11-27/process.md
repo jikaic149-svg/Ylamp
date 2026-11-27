@@ -77,4 +77,11 @@
 - 沿embedded-firmware-workflow保留实板/验证身份及日志，按ponytail复用正常Git提交/推送，不新增发布包、分支、依赖或硬件操作。沿用`.gitignore`的build/及缓存排除，不上传原始JSONL/CSV、固件BIN/ELF、1 MiB烧前备份、Node依赖或构建产物；它们仍在本地，本提交不是这些文件的远端备份。上传文件最长约112 KiB，没有大二进制。
 - 提交前检查：全范围常见私钥和GitHub/OpenAI/AWS token格式无命中；`git diff --check`通过（仅现有LF/CRLF提示）。集成报告14份源哈希逐项一致，BIN仍5A68、预设SHA仍D8A9FA0E…9CCEE6E。重新执行五轴Python67/67及预设Python5/5通过。
 - CTest首轮因沙箱不能写LastTest.log未运行；获权限后27项C++测试进程以0xc0000135未启动，其余11项通过。用本地objdump确认bsp_tests依赖libstdc++-6.dll，既有MSYS2/UCRT运行库存在；仅为该命令进程补`C:/msys64/ucrt64/bin`到PATH后38/38全部通过，未修改源码或系统PATH。Git远端查询初次沙箱schannel凭据访问失败，经批准重跑后成功，没有切换TLS后端或更改Git配置。
-- 当前Git未配置作者，后续提交沿用仓库最近5次一致的既有GitHub noreply身份，仅命令级传入，不改全局配置。待完成：暂存最终范围核对、创建提交、普通快进推送与远端HEAD复核，再补充真实回执。本轮不重新构建ARM或触碰COM/SWD/实物。
+- 当前Git未配置作者，实际提交沿用仓库最近5次一致的既有GitHub noreply身份，仅命令级传入，不改全局配置。最终暂存核对正好32文件，无build/BIN/ELF/JSONL/CSV/依赖/缓存产物，也无未暂存差异；主提交已创建为`a1cb8f38460e7eaa8e3208135462324a70e20121`，标题`Integrate common-progress trajectories and validated v2 presets`，32文件/1209增/899删。本轮不重新构建ARM或触碰COM/SWD/实物。
+
+### 推送受连接异常阻塞：本地提交保留，未报告上传成功
+
+- 首次`git push origin main`无返回，最终报告`Connection timed out after 300018 milliseconds`；独立默认只读查询也挂起。受控HTTP/1.1只读查询（20秒低速超时）报告Operation too slow；仅命令级OpenSSL只读查询报告Recv failure/connection reset。未关闭证书校验、未更改Git全局/仓库配置、系统证书、代理、远端URL或分支历史。
+- 只读网络检查曾取得GitHub首页及本仓库`info/refs?service=git-upload-pack`的HTTP200（读取端点约1秒）；推送协商`info/refs?service=git-receive-pack`独立HTTPS检查20秒0字节超时。过滤凭据/Cookie/正文的Git只读连接诊断一度成功取得HTTP200及远端main仍为`1665de0da62ab5809450220dcf0395e679325034`；未据此认定推送成功或全局GitHub故障。
+- 初次推送已自行超时退出；仅结束已核实属于本次挂起只读查询的HTTPS助手PID15032（核名称、启动时刻及精确仓库命令行），没有停止无关Git进程。随后在连接一度恢复且远端仍旧基线的证据下，以原Schannel配置、30秒低速超时重试一次正常推送，仍报告Operation too slow。最后兼容协议只读核验又在约21秒后无法连接github.com:443；当前远端无法再次确认，最近成功核验仍为旧基线，不冒称同步。
+- 当前代码主提交安全保存在本地，普通推送未成功；追加本地文档回执记录真实状态，不force-push/rebase/reset、不切换远端/认证身份、不删除原始证据。网络或代理恢复后须重新核远端，再正常推送并核HEAD；不将该外部阻碍解释为源码/测试失败。此轮离线回归全部通过，生产源码及实板没有新改动。
