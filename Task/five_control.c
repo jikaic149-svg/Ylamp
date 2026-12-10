@@ -26,6 +26,8 @@ static struct {
     bool return_drag;
     bool local_trajectory;
     double local_origin_deg[5];
+    FiveControl_TxDiag tx_diag;
+    FiveControl_TxDiag fault_tx_diag; /* Latched on active failure tick; survives subsequent ticks. */
 } c;
 #ifdef STM32H723xx
 /* CPU-only planning cache, not DMA. NOLOAD is initialized explicitly below. */
@@ -515,6 +517,7 @@ void FiveControl_Tick(uint32_t now)
     if (!c.init || __get_IPSR() || now-c.last<FIVE_PERIOD_MS) { return; }
     const uint32_t gap=now-c.last;
     c.last=now; c.s.ticks++; c.s.submitted=0;
+    c.tx_diag=(FiveControl_TxDiag){.tick=c.s.ticks,.active_status=(uint8_t)BSP_CAN_OK};
     unsigned old=c.known_enabled, why=observe(c.moving || c.at_target || c.support.test_joint);
     if (old || c.moving || c.at_target) {
         if (gap>FIVE_MAX_SKEW_MS) { why|=FIVE_TIMING; }
@@ -543,13 +546,23 @@ void FiveControl_Tick(uint32_t now)
                     g_five_mit_hw,c.s.gravity_nm,c.motor,&sent);
                 finished=elapsed==c.duration;
             }
+            bool active_failed=false;
+            c.tx_diag.active_submitted_mask=(uint8_t)(sent ? ((1U<<sent)-1U) : 0U);
+            c.tx_diag.active_status=(uint8_t)result;
             if (result==BSP_CAN_OK && sent==5) {
                 c.s.submitted=FIVE_ALL;
                 /* POSITION means timed trajectory complete, feedback hold
                  * continues. Actual error is reported, never latched as a
                  * fixed-angle/settling-time fault during commissioning. */
                 if (finished) { c.at_target=true; c.moving=false; }
-            } else { fault(result==BSP_CAN_INVALID_ARG ? FIVE_LIMIT : FIVE_TX); }
+            } else {
+                active_failed=true;
+                /* Only attribute failed_axis when per-axis CAN TX actually failed;
+                 * pre-send rejection (BSP_CAN_INVALID_ARG) leaves failed_axis=0. */
+                c.tx_diag.failed_axis=(uint8_t)((result!=BSP_CAN_INVALID_ARG && sent<5) ? sent+1U : 0U);
+                fault(result==BSP_CAN_INVALID_ARG ? FIVE_LIMIT : FIVE_TX);
+            }
+            if (active_failed) { c.fault_tx_diag=c.tx_diag; }
         }
     }
     if (!c.moving && !c.at_target) {
@@ -560,6 +573,10 @@ void FiveControl_Tick(uint32_t now)
         }
         FiveSupport_TestTick(&c.support,now);
         support(c.known_enabled);
+        c.tx_diag.fallback_submitted_mask=c.s.submitted;
+        if (c.fault_tx_diag.tick==c.s.ticks) {
+            c.fault_tx_diag.fallback_submitted_mask=c.s.submitted;
+        }
     }
     if (c.j3_finish) {
         if ((c.s.fault & ~FIVE_BAD_FEEDBACK) || (why & ~FIVE_BAD_FEEDBACK) ||
@@ -588,3 +605,5 @@ void FiveControl_Tick(uint32_t now)
     c.s.impedance_test_started_ms=c.support.test_started_ms;
     FiveHistory_Run(HAL_GetTick()); /* After motor submission; no erase/program wait. */
 }
+const FiveControl_TxDiag *FiveControl_TxDiagNow(void) { return &c.tx_diag; }
+const FiveControl_TxDiag *FiveControl_FaultTxDiagNow(void) { return &c.fault_tx_diag; }

@@ -259,6 +259,7 @@ class OptimizedTests(unittest.TestCase):
         low = np.degrees(REFS[:, 1]-REFS[:, 0])
         high = np.degrees(REFS[:, 2]-REFS[:, 0])
         origin = high-2
+        origin[1], origin[2] = 10., 15.  # Keep J2/J3 in collision-free posture while testing J1/J4 envelope shift.
         velocity = [.05, -.02, .01, -.01, 0]
         curve = RuckigTrajectory(origin, self.points, program=self.program,
                                  origin_velocity_rad_s=velocity)
@@ -350,6 +351,25 @@ class OptimizedTests(unittest.TestCase):
         reply = bytearray(40)
         struct.pack_into("<I", reply, 16, 3 | 2 << 8 | 2 << 10 | 2 << 12)
         self.assertEqual(decode(reply)["count"], 512)
+
+    def test_adaptive_fit_preserves_music_body_and_bounds(self):
+        from optimize_lookaround import optimize
+        source_path = next(ROOT.parent.glob("*/learned-music-zero-reference.csv"))
+        record = optimize(source_path, fit_rest_endpoints=True)
+        self.assertEqual(record["jerk_weight"], "adaptive")
+        rep = record["validation"]
+        self.assertTrue(np.all(np.array(rep["admission_v_a_j"]) <= np.array(rep["limits_v_a_j"])))
+        self.assertLessEqual(max(rep["max_interior_jerk_jump_rad_s3"]), .02)
+        self.assertTrue(all(v > .06 for v in np.array(rep["peak_v_a_j"])[:, 0]))
+        t, q, _, _ = read_source(source_path, fit_rest_endpoints=True)
+        pts = record["points"]
+        times = np.array([p["at_ms"]-2 for p in pts])*.001
+        c = coefficients(np.radians([p["position_deg"] for p in pts]),
+                         np.array([p["velocity_rad_s"] for p in pts]),
+                         np.array([p["acceleration_rad_s2"] for p in pts]), times)
+        body = (t > 1.) & (t < 23.)
+        rms_deg = np.sqrt(np.mean((np.degrees(evaluate(c, times, t[body], 0)-q[body]))**2, axis=0))
+        self.assertTrue(np.all(rms_deg < .20), f"Unexpected body RMS deg: {rms_deg}")
 
 
 if __name__ == "__main__":

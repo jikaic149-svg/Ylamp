@@ -230,7 +230,7 @@ export function loadModel(urdfPath, installationRules = {}, pruneInstallation = 
       if (a.linkIndex === b.linkIndex) continue; // Same rigid link, not an adjacent-link exemption.
       if (a.name === 'part9' && b.name === 'part7') [a, b] = [b, a];
       const name = [a.name, b.name].sort().join('/');
-      const pair = { a, b, name, cache: new Map(), aBVH: a.bvh, bBVH: b.bvh };
+      const pair = { a, b, name, cache: new Map(), aBVH: a.bvh, bBVH: b.bvh, swap: false };
       const originalMount = name === 'part7/part9' && Object.keys(installationRules).length;
       if (originalMount) assert(zero[1].elements.every((v, j) => Math.abs(v-new Matrix4().elements[j]) < 1e-9));
       const rule = installationRules[name] ?? (originalMount ? mountRule : null);
@@ -244,12 +244,20 @@ export function loadModel(urdfPath, installationRules = {}, pruneInstallation = 
           geometry.boundsTree = pair[key];
         }
       }
+      // Traverse from the smaller mesh BVH first: symmetric OBB test, much faster on dense pairs.
+      pair.swap = pair.aBVH.geometry.attributes.position.count > pair.bBVH.geometry.attributes.position.count;
       pairs.push(pair);
     }
   }
-  const relativeMatrix = new Matrix4(), line = new Line3(), toChild = new Matrix4();
+  const relativeMatrix = new Matrix4(), invRelativeMatrix = new Matrix4(), line = new Line3(), toChild = new Matrix4();
+  const poseCache = new Map();
+  let lastPoseKey = null;
   function collisions(q, details = null, timing = null) {
     assert(q.length === 5 && q.every(Number.isFinite));
+    const poseKey = q.join(',');
+    if (!details && !timing && poseKey === lastPoseKey && poseCache.has(poseKey)) {
+      return poseCache.get(poseKey);
+    }
     const world = [new Matrix4()];
     for (let i = 0; i < 5; ++i) {
       world.push(world[i].clone().multiply(origins[i])
@@ -259,6 +267,10 @@ export function loadModel(urdfPath, installationRules = {}, pruneInstallation = 
       b.world.multiplyMatrices(world[b.linkIndex], b.local);
       b.inverse.copy(b.world).invert();
       b.box.copy(b.geometry.boundingBox).applyMatrix4(b.world);
+    }
+    lastPoseKey = poseKey;
+    if (!details && !timing && poseCache.has(poseKey)) {
+      return poseCache.get(poseKey);
     }
     const hits = [];
     for (const pair of pairs) {
@@ -275,8 +287,15 @@ export function loadModel(urdfPath, installationRules = {}, pruneInstallation = 
           toChild.copy(world[high]).invert().multiply(a.world);
           // The library's oriented-box traversal is much tighter than bvhcast's
           // transformed AABBs for nested, dense motor/case meshes.
-          const possible = !pruneInstallation || !Object.keys(installationRules).length
-            || pair.aBVH.intersectsGeometry(pair.bBVH.geometry, relativeMatrix);
+          let possible = !pruneInstallation || !Object.keys(installationRules).length;
+          if (!possible) {
+            if (pair.swap) {
+              invRelativeMatrix.copy(relativeMatrix).invert();
+              possible = pair.bBVH.intersectsGeometry(pair.aBVH.geometry, invRelativeMatrix);
+            } else {
+              possible = pair.aBVH.intersectsGeometry(pair.bBVH.geometry, relativeMatrix);
+            }
+          }
           hit = possible && pair.aBVH.bvhcast(pair.bBVH, relativeMatrix, {
             intersectsTriangles: (ta, tb) => {
               if (!ta.intersectsTriangle(tb, line, true)) return false;
@@ -302,6 +321,7 @@ export function loadModel(urdfPath, installationRules = {}, pruneInstallation = 
       if (hit) hits.push(pair.name);
       if (timing) timing.push({pair:pair.name, milliseconds:performance.now()-started, hit});
     }
+    if (!details) poseCache.set(poseKey, hits);
     return hits;
   }
   function floorHits(urdfY = .0587451) {

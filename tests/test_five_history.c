@@ -128,17 +128,22 @@ static void encoder_zero_crossings(void)
     for (unsigned axis=0;axis<5;++axis) {
         /* Synthetic history inputs, not claims these poses fit mechanical travel. */
         empty();pose[axis]=-.1f*RAD;committed(1,31);
+        /* Sub-hysteresis jitter around 0 deg must NOT trigger a write storm. */
         pose[axis]=.1f*RAD;step(31);
+        assert(FiveHistory_StatusNow()->writes==1);
+        assert(!(FiveHistory_StatusNow()->flags&FIVE_HISTORY_WRITING));
+        /* Genuine crossing beyond 1.5 deg hysteresis commits and restores turn. */
+        pose[axis]=1.6f*RAD;step(31);
         assert(FiveHistory_StatusNow()->writes==1);
         assert(FiveHistory_StatusNow()->flags&FIVE_HISTORY_WRITING);
         committed(2,31);
-        assert(fabsf(FiveHistory_StatusNow()->saved_rad[axis]-.1f*RAD)<2e-6f);
+        assert(fabsf(FiveHistory_StatusNow()->saved_rad[axis]-1.6f*RAD)<2e-6f);
         for (unsigned n=0;n<10;++n) { step(31); }
         assert(FiveHistory_StatusNow()->writes==2); /* No repeated write at rest. */
-        pose[axis]=-.1f*RAD;step(31);
+        pose[axis]=-1.6f*RAD;step(31);
         assert(FiveHistory_StatusNow()->flags&FIVE_HISTORY_WRITING);
         committed(3,31);
-        assert(fabsf(FiveHistory_StatusNow()->saved_rad[axis]+.1f*RAD)<2e-6f);
+        assert(fabsf(FiveHistory_StatusNow()->saved_rad[axis]+1.6f*RAD)<2e-6f);
         power_cycle();
         assert(FiveHistory_StatusNow()->sequence==3);
         DM_Motor_Feedback_t f={.position_rad=pose[axis],.velocity_rad_s=0,
@@ -148,13 +153,28 @@ static void encoder_zero_crossings(void)
 }
 static void zero_crossing_during_write(void)
 {
-    empty();pose[3]=-.1f*RAD;committed(1,31);
-    pose[3]=.1f*RAD;step(31); /* Body write for the positive-side record. */
-    pose[3]=-.1f*RAD;step(31); /* Cross back before that record commits. */
+    empty();pose[3]=-1.6f*RAD;committed(1,31);
+    pose[3]=1.6f*RAD;step(31); /* Body write for the positive-side record. */
+    pose[3]=-1.6f*RAD;step(31); /* Cross back before that record commits. */
     committed(3,31);
     assert(fabsf(FiveHistory_StatusNow()->saved_rad[3]-pose[3])<2e-6f);
     for (unsigned n=0;n<10;++n) { step(31); }
     assert(FiveHistory_StatusNow()->writes==3);
+}
+static void mid_write_failure_releases_w25q64_lock(void)
+{
+    empty();pose[0]=-2.f*RAD;committed(1,31);
+    pose[0]=2.f*RAD;step(31); /* Enter write_phase=1 holding W25Q64_HISTORY lock. */
+    assert(FiveHistory_StatusNow()->flags&FIVE_HISTORY_WRITING);
+    assert(!W25Q64_TryLock(W25Q64_LOOKAROUND)); /* Lock held during active write. */
+    clock_ms+=10;
+    io_failure=true;
+    step(31); /* Mid-write failure clears READY; lock must still be released. */
+    io_failure=false;
+    assert(!(FiveHistory_StatusNow()->flags&FIVE_HISTORY_READY));
+    assert(FiveHistory_StatusNow()->flags&FIVE_HISTORY_IO_ERROR);
+    assert(W25Q64_TryLock(W25Q64_LOOKAROUND));
+    W25Q64_Unlock(W25Q64_LOOKAROUND);
 }
 static void zero_crossing_is_not_raw_renumbering_or_software_zero(void)
 {
@@ -277,6 +297,7 @@ static void initial_legal_branch(void)
 int main(void)
 {
     thresholds();encoder_zero_crossings();zero_crossing_during_write();
+    mid_write_failure_releases_w25q64_lock();
     zero_crossing_is_not_raw_renumbering_or_software_zero();
     restore_and_wrap();partial_axes_and_stale();
     torn_writes();rollover_and_erase_loss();foreign_and_missing();initial_legal_branch();

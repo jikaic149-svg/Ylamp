@@ -79,9 +79,10 @@ bool FiveMIT_PrepareInBox(FiveMIT_Plan *p,const FiveMIT_Box *box,const double fr
 }
 
 static bool sample_reference(const FiveMIT_Reference *r,const FiveMIT_State *x,
-                              const FiveMIT_Axis profile[5],FiveMIT_Output *out)
+                              const FiveMIT_Axis profile[5],bool check_budget,FiveMIT_Output *out)
 {
     if (!r || !x || !profile || !out) { return false; }
+    if (!FiveWorkspace_CollisionClear(r->position_deg)) { return false; }
     float q[5],tau[5];
     FiveMIT_Output next={0};
     for (int i=0;i<5;++i) {
@@ -95,7 +96,7 @@ static bool sample_reference(const FiveMIT_Reference *r,const FiveMIT_State *x,
             !isfinite(cfg->coulomb_nm) || cfg->coulomb_nm<0 ||
             !isfinite(cfg->viscous_nm_s_rad) || cfg->viscous_nm_s_rad<0 ||
             !isfinite(cfg->smooth_rad_s) || cfg->smooth_rad_s<=0 ||
-            !isfinite(cfg->model_max_nm) || cfg->model_max_nm<=0) { return false; }
+            !isfinite(cfg->model_max_nm) || (check_budget && cfg->model_max_nm<=0)) { return false; }
         q[i]=JointCoordinates_ModelRadians(x->software_deg[i],cfg->cad_offset_deg);
         next.motor[i]=(DM_Motor_MIT_Command_t){
             .position_rad=(float)(x->raw_rad[i]+(r->position_deg[i]-x->software_deg[i])*RAD),
@@ -108,14 +109,15 @@ static bool sample_reference(const FiveMIT_Reference *r,const FiveMIT_State *x,
         c->torque_ff_nm=tau[i]+cfg->viscous_nm_s_rad*v+
             (cfg->coulomb_nm!=0 ? cfg->coulomb_nm*tanhf(v/cfg->smooth_rad_s) : 0);
         const float predicted=c->kp*(c->position_rad-x->raw_rad[i])+c->kd*(c->velocity_rad_s-v)+c->torque_ff_nm;
-        if (!isfinite(predicted) || fabsf(predicted)>cfg->model_max_nm ||
-            DM_Motor_EncodeMIT(&g_motor_can_config[i],c,&next.frame[i])!=BSP_CAN_OK) { return false; }
+        if (!isfinite(predicted)) { return false; }
+        if (check_budget && (fabsf(predicted)>cfg->model_max_nm ||
+            DM_Motor_EncodeMIT(&g_motor_can_config[i],c,&next.frame[i])!=BSP_CAN_OK)) { return false; }
     }
     *out=next;return true;
 }
 
-bool FiveMIT_Sample(const FiveMIT_Plan *p,double elapsed,const FiveMIT_State *x,
-                    const FiveMIT_Axis profile[5],FiveMIT_Output *out)
+static bool sample_plan(const FiveMIT_Plan *p,double elapsed,const FiveMIT_State *x,
+                        const FiveMIT_Axis profile[5],bool check_budget,FiveMIT_Output *out)
 {
     if (!p || !x || !profile || !out || !(p->seconds>0) || !isfinite(p->seconds) ||
         !isfinite(elapsed) || elapsed<0 || elapsed>p->seconds ||
@@ -146,7 +148,13 @@ bool FiveMIT_Sample(const FiveMIT_Plan *p,double elapsed,const FiveMIT_State *x,
         reference.velocity_rad_s[i]=(float)(RAD*delta*ds);
         reference.acceleration_rad_s2[i]=(float)(RAD*delta*dds);
     }
-    return sample_reference(&reference,x,profile,out);
+    return sample_reference(&reference,x,profile,check_budget,out);
+}
+
+bool FiveMIT_Sample(const FiveMIT_Plan *p,double elapsed,const FiveMIT_State *x,
+                    const FiveMIT_Axis profile[5],FiveMIT_Output *out)
+{
+    return sample_plan(p,elapsed,x,profile,true,out);
 }
 
 static bool friction_torque(unsigned axis,float reference,float nominal_g,
@@ -239,13 +247,15 @@ bool FiveMIT_SampleFeedback(const FiveMIT_Plan *p,double elapsed,const FiveMIT_S
                             const float support_g[5],FiveMIT_Output *out)
 {
     FiveMIT_Output next;FiveMIT_Axis active[5];active_profile(active);
-    if (!FiveMIT_Sample(p,elapsed,x,active,&next)) { return false; }
+    /* Intermediate nominal inverse dynamics only checks finiteness; the active
+     * total budget max_nm is enforced once on the final composed demand. */
+    if (!sample_plan(p,elapsed,x,active,false,&next)) { return false; }
     return feedback(&next,elapsed,x,support_g,out);
 }
 bool FiveMIT_SampleReferenceFeedback(const FiveMIT_Reference *r,double elapsed,
     const FiveMIT_State *x,const float support_g[5],FiveMIT_Output *out)
 {
     FiveMIT_Output next;FiveMIT_Axis active[5];active_profile(active);
-    if (!sample_reference(r,x,active,&next)) { return false; }
+    if (!sample_reference(r,x,active,false,&next)) { return false; }
     return feedback(&next,elapsed,x,support_g,out);
 }

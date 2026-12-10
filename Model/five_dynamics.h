@@ -23,6 +23,10 @@ bool FiveDynamics_GravityLoad(const float q[FIVE_AXES], float tau[FIVE_AXES],
  * are required. On failure tau is unchanged. */
 bool FiveDynamics_GravityResidual(const float q[FIVE_AXES],
     const float delta[FIVE_AXES][4], float tau[FIVE_AXES]);
+/* Onboard lightweight capsule & table-plane self-collision guard in CAD radians.
+ * Checks non-adjacent link cores (shade/wrist/elbow vs base/j1/j2) and table clearance.
+ * This is a fast onboard safety envelope, not a full 3D mesh collision proof. */
+bool FiveDynamics_SelfCollisionClear(const float q[FIVE_AXES]);
 #ifdef __cplusplus
 }
 #endif

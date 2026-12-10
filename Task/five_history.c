@@ -16,7 +16,7 @@ static struct {
     struct { float reference,velocity,offset;uint32_t count,at;bool seen; } axis[5];
     uint32_t signature,operation_at,erase_at,suspend_at;
     unsigned active,cursor[2],write_phase,erase_phase,erase_sector;
-    bool blank[2],initialized;
+    bool blank[2],initialized,lock_held;
     uint8_t image[RECORD];
 } h;
 
@@ -193,16 +193,23 @@ static unsigned fresh(uint32_t now)
     }
     return mask;
 }
+/* Hysteresis around encoder phase-zero crossings to prevent +/-1 LSB jitter
+ * from triggering repeated flash commits while still saving genuine turn changes. */
+#define FIVE_HISTORY_ZERO_HYST_RAD (1.5f * RAD)
 static bool due(unsigned mask)
 {
     for (unsigned i=0;i<5;++i) {
-        if ((mask&(1U<<i)) && (!(h.s.saved_mask&(1U<<i)) ||
-            /* A real encoder phase-zero crossing changes the continuous N.
-             * Save even a sub-degree crossing; a raw +/-2*pi renumbering
-             * corrected by Reference() does not change N or cause a write. */
-            floorf(h.axis[i].reference/JOINT_TURN_RAD)!=
-                floorf(h.s.saved_rad[i]/JOINT_TURN_RAD) ||
-            fabsf(h.axis[i].reference-h.s.saved_rad[i])>=h.s.step_deg[i]*RAD)) { return true; }
+        if (!(mask&(1U<<i))) { continue; }
+        if (!(h.s.saved_mask&(1U<<i))) { return true; }
+        const float delta=fabsf(h.axis[i].reference-h.s.saved_rad[i]);
+        if (delta>=h.s.step_deg[i]*RAD) { return true; }
+        /* A real encoder phase-zero crossing changes the continuous N.
+         * Require a small hysteresis displacement so +/-1 LSB chatter on 0 deg
+         * cannot cause a write storm; a genuine turn crossing still commits
+         * well inside the +/-180 deg power-loss recovery margin. */
+        if (floorf(h.axis[i].reference/JOINT_TURN_RAD)!=
+                floorf(h.s.saved_rad[i]/JOINT_TURN_RAD) &&
+            delta>=FIVE_HISTORY_ZERO_HYST_RAD) { return true; }
     }
     return false;
 }
@@ -296,7 +303,31 @@ static void run(uint32_t now)
 }
 void FiveHistory_Run(uint32_t now)
 {
-    if (!(h.s.flags&FIVE_HISTORY_READY) || !W25Q64_TryLock(W25Q64_HISTORY)) { return; }
+    if (!(h.s.flags&FIVE_HISTORY_READY)) {
+        if (h.lock_held) {
+            uint8_t sr1=0,sr2=0;
+            if (!W25Q64_Status(&sr1,&sr2) || (!(sr1&1U) && !(sr2&0x80U))) {
+                h.write_phase=0;h.erase_phase=0;h.lock_held=false;
+                W25Q64_Unlock(W25Q64_HISTORY);
+            }
+        }
+        return;
+    }
+    if (!h.lock_held) {
+        if (!W25Q64_TryLock(W25Q64_HISTORY)) { return; }
+        h.lock_held=true;
+    }
     run(now);
-    if (!h.write_phase && !h.erase_phase) { W25Q64_Unlock(W25Q64_HISTORY); }
+    if (!(h.s.flags&FIVE_HISTORY_READY)) {
+        uint8_t sr1=0,sr2=0;
+        if (!W25Q64_Status(&sr1,&sr2) || (!(sr1&1U) && !(sr2&0x80U))) {
+            h.write_phase=0;h.erase_phase=0;h.lock_held=false;
+            W25Q64_Unlock(W25Q64_HISTORY);
+        }
+        return;
+    }
+    if (!h.write_phase && !h.erase_phase) {
+        h.lock_held=false;
+        W25Q64_Unlock(W25Q64_HISTORY);
+    }
 }

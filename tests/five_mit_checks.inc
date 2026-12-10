@@ -390,11 +390,9 @@ static void test_five_mit(void)
     yb[4]=NAN;assert(!FiveWorkspace_Line(ya,yb));yb[4]=5;
     assert(!FiveMIT_CheckBox(&yaw_box,yb,ya));
 
-    /* All five axes can leave the old small box, including nonzero J1.
-     * J4 spans raw -179..349 (528 degrees after the retained 1-degree inset).
-     * These are range checks ONLY, not a physical collision-free trajectory. */
-    double lo[5]={-200,-34,-85,-234.7024265,-21};
-    double hi[5]={200,45,114,293.2975735,21};
+    /* Wide multi-axis travel (J1 +/-200, J4 528 deg) in collision-free J2/J3 posture. */
+    double lo[5]={-200,-20,-15,-234.7024265,-21};
+    double hi[5]={200,25,30,293.2975735,21};
     assert(FiveWorkspace_Line(lo,hi) && FiveWorkspace_Line(hi,lo));
     assert(FiveMIT_CheckBox(&yaw_box,lo,hi));
     assert(FiveMIT_Prepare(&p,lo,hi,60));
@@ -405,6 +403,42 @@ static void test_five_mit(void)
     assert(!FiveMIT_Prepare(&p,lo,hi,NAN));
     assert(!FiveMIT_CheckBox(&yaw_box,hi,lo) && !yaw_box.valid);
 
+    /* Onboard capsule/table self-collision guard blocks table-slam & base-crash poses. */
+    const double slam_back[5]={0,70,120,0,0};
+    const double fold_base[5]={0,50,130,0,20};
+    assert(!FiveWorkspace_CollisionClear(slam_back));
+    assert(!FiveWorkspace_CollisionClear(fold_base));
+    assert(!FiveWorkspace_Line(lo,slam_back));
+
+    /* Active feedback budget must enforce max_nm on final composed demand only,
+     * not falsely reject when intermediate nominal tau exceeds max_nm but friction
+     * brings final composed torque back inside budget. */
+    {
+        const FiveMIT_State sx={
+            .software_deg={56.040728f,1.841552f,12.938188f,129.562292f,15.332533f},
+            .raw_rad={0,0,0,0,0},
+            .velocity_rad_s={.42f,0,0,0,0}
+        };
+        const FiveMIT_Reference sr={
+            .position_deg={56.040728,1.841552,12.938188,129.562292,15.332533},
+            .velocity_rad_s={.42f,0,0,0,0},
+            .acceleration_rad_s2={-133.18148f,0,0,0,0}
+        };
+        float q_cad[5], sg[5]={0};
+        for (int k=0;k<5;++k) {
+            q_cad[k]=(float)((sx.software_deg[k]+g_five_mit_hw[k].cad_offset_deg)*3.14159265358979323846/180.);
+        }
+        FiveMIT_Output out_fb;
+        assert(FiveSupport_GravityModel(q_cad,(float)(sx.software_deg[2]*3.14159265358979323846/180.),sg));
+        /* Intermediate nominal J1 tau is ~-4.12 Nm (>4), but +0.76 Nm friction keeps
+         * final composed torque ~-3.36 Nm (<=4): must pass. */
+        assert(FiveMIT_SampleReferenceFeedback(&sr,1.0,&sx,sg,&out_fb));
+        /* Pushing acceleration further so final composed demand exceeds 4 Nm must fail. */
+        FiveMIT_Reference sr_over=sr;
+        sr_over.acceleration_rad_s2[0]=-175.f;
+        assert(!FiveMIT_SampleReferenceFeedback(&sr_over,1.0,&sx,sg,&out_fb));
+    }
+
 #define JOINT_REFERENCE(joint, zero, lower, upper, kind) {(lower)-(zero)+1.,(upper)-(zero)-1.},
     const double bounds[5][2]={
 #include "joint_references.def"
@@ -412,6 +446,7 @@ static void test_five_mit(void)
 #undef JOINT_REFERENCE
     for (int i=0;i<5;++i) {
         double edge[5];memcpy(edge,lo,sizeof edge);
+        if (i==1 || i==2) { continue; } /* Extreme J2/J3 corners are tested by self-collision guard. */
         edge[i]=bounds[i][0];assert(FiveWorkspace_Line(edge,hi));
         edge[i]-=.0001;assert(FiveWorkspace_Line(edge,hi)); /* Inward departure only. */
         assert(!FiveWorkspace_Line(hi,edge));
@@ -775,6 +810,37 @@ static void test_smooth_control(void)
     can_io[1].free_slots=0;FiveControl_Tick(test_tick+=2);
     assert(s->phase==FIVE_DEGRADED && (s->fault & FIVE_TX) && s->submitted==0x1c);
     assert_gravity_frames(s,0x1c); /* Fault G handover is immediate, not ramped. */
+    {
+        const FiveControl_TxDiag *td=FiveControl_TxDiagNow();
+        const FiveControl_TxDiag *ftd=FiveControl_FaultTxDiagNow();
+        const uint32_t fault_tick=s->ticks;
+        assert(td->tick==fault_tick && td->active_submitted_mask==0 &&
+               td->failed_axis==1 && td->fallback_submitted_mask==0x1c &&
+               td->active_status==BSP_CAN_BUSY);
+        assert(ftd->tick==fault_tick && ftd->failed_axis==1 &&
+               ftd->fallback_submitted_mask==0x1c);
+        /* Subsequent healthy-support ticks clear per-tick td but preserve latched ftd. */
+        can_io[1].free_slots=8;FiveControl_Tick(test_tick+=2);
+        assert(td->tick==fault_tick+1 && td->failed_axis==0);
+        assert(ftd->tick==fault_tick && ftd->failed_axis==1 &&
+               ftd->active_status==BSP_CAN_BUSY && ftd->fallback_submitted_mask==0x1c);
+    }
+    assert(FiveControl_Acknowledge()==BSP_CAN_OK);
+    assert(FiveControl_Move(to,1000)==BSP_CAN_OK);
+    for (unsigned ms=0;ms<100 && !s->fault;ms+=2) {
+        plant_sample_at(0,1,workspace_center_raw(0)+.35f);
+        for (unsigned i=1;i<5;++i) { plant_sample(i,1); }
+        FiveControl_Tick(test_tick+=2);
+    }
+    const FiveControl_TxDiag *rejected=FiveControl_FaultTxDiagNow();
+    const uint32_t rejected_tick=s->ticks;
+    assert(s->fault==FIVE_LIMIT && rejected->tick==rejected_tick &&
+           rejected->active_status==BSP_CAN_INVALID_ARG && rejected->failed_axis==0 &&
+           rejected->active_submitted_mask==0 && rejected->fallback_submitted_mask==31);
+    assert_gravity_frames(s,31);
+    FiveControl_Tick(test_tick+=2);
+    assert(rejected->tick==rejected_tick && rejected->active_status==BSP_CAN_INVALID_ARG &&
+           FiveControl_TxDiagNow()->active_status==BSP_CAN_OK);
     for (unsigned i=1;i<=5;++i) { assert(!motor_enable_calls[i] && !motor_disable_calls[i]); }
     puts("PASS: 500 Hz cadence, quintic PD entry, unchanged G/budgets/raw feedback and immediate fault handover");
 }

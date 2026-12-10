@@ -25,6 +25,8 @@ bool FiveWorkspace_TrajectoryBounds(const double start[5],const double end[5],
  * All arrays are required; output is unchanged on failure. */
 bool FiveWorkspace_Place(const double current[5],const double relative_minimum[5],
                          const double relative_maximum[5],double first[5]);
+/* Lightweight onboard capsule & table-plane self-collision check in software degrees. */
+bool FiveWorkspace_CollisionClear(const double software_deg[5]);
 #ifdef __cplusplus
 }
 #endif

@@ -26,10 +26,20 @@ typedef struct {
     uint8_t impedance_test_joint;
 } FiveControl_Status;
 
+typedef struct {
+    uint32_t tick;
+    uint8_t active_submitted_mask;   /* Axes queued by active MIT in this tick. */
+    uint8_t fallback_submitted_mask; /* Axes queued by support/gravity fallback in this tick. */
+    uint8_t failed_axis;             /* 0=none or pre-send reject; 1..5=first axis whose CAN TX failed. */
+    uint8_t active_status;           /* BSP_CAN_Status_t of active TX attempt. */
+} FiveControl_TxDiag;
+
 /* Sole motor owner, ordinary app task. All setters are explicit, never from USB ISR. */
 bool FiveControl_Init(DM_Motor_t *const motors[FIVE_AXES], uint32_t now);
 void FiveControl_Tick(uint32_t now);
 const FiveControl_Status *FiveControl_StatusNow(void);
+const FiveControl_TxDiag *FiveControl_TxDiagNow(void);
+const FiveControl_TxDiag *FiveControl_FaultTxDiagNow(void);
 BSP_CAN_Status_t FiveControl_Move(const double target_deg[FIVE_AXES],uint32_t duration_ms);
 #define FIVE_HOST_MIN_SPEED_RAD_S .06f
 /* Same native MIT owner/gates/effort/hold/exit as Move; finite single-axis reference.

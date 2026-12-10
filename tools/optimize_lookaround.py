@@ -116,15 +116,55 @@ def basis(times, samples, derivative):
     return out
 
 
-def fit(t, q, v, times, rests, weight):
-    """Future boundary/rest constraints propagate across the whole motion."""
+def _axis_system(t, q_axis, v_axis, times, axis_rests, pos, vel, jerk_base, c3):
+    n = len(times)
+    equations = list(c3)
+    target = [0.]*len(c3)
+    fixed = {0: q_axis[0], n-1: q_axis[-1]}
+    for lo, hi, level in axis_rests:
+        fixed.update({k: level for k, x in enumerate(times) if lo-1e-8 <= x <= hi+1e-8})
+    for k, level in fixed.items():
+        for d, value in enumerate((level, 0., 0.)):
+            row = np.zeros(3*n)
+            row[3*k+d] = 1
+            equations.append(row)
+            target.append(value)
+    equations.extend((basis(times, [times[0]], 3)[0], basis(times, [times[-1]], 3)[0]))
+    target.extend((0., 0.))
+    e, b = np.asarray(equations), np.array(target)
+    scales = np.linalg.norm(e, axis=1)
+    e, b = e/scales[:, None], b/scales
+    u, s, vh = np.linalg.svd(e, full_matrices=True)
+    rank = np.count_nonzero(s > s[0]*1e-10)
+    particular = vh[:rank].T@((u[:, :rank].T@b)/s[:rank])
+    null = vh[rank:].T
+    return dict(e=e, b=b, fixed=fixed, particular=particular, null=null,
+                pos_null=pos@null, vel_null=(.04*vel)@null, jerk_null=jerk_base@null,
+                pos_rhs=q_axis-pos@particular, vel_rhs=.04*(v_axis-vel@particular),
+                jerk_rhs=-(jerk_base@particular))
+
+
+def _solve_axis(sys_data, seg_weights, n):
+    sw = np.repeat(np.sqrt(seg_weights), 3)
+    design = np.vstack((sys_data["pos_null"], sys_data["vel_null"], sw[:, None]*sys_data["jerk_null"]))
+    y = np.r_[sys_data["pos_rhs"], sys_data["vel_rhs"], sw*sys_data["jerk_rhs"]]
+    x = sys_data["particular"]+sys_data["null"]@np.linalg.lstsq(design, y, rcond=None)[0]
+    if np.max(abs(sys_data["e"]@x-sys_data["b"])) > 1e-8:
+        raise ValueError("Inconsistent rest/continuity constraints")
+    # Eliminate numerical residue in exact rest nodes before float32.
+    for k, level in sys_data["fixed"].items():
+        x[3*k:3*k+3] = (level, 0, 0)
+    return x.reshape(n, 3)
+
+
+def _prepare_basis(t, times):
     n = len(times)
     pos, vel = basis(times, t, 0), basis(times, t, 1)
     # Gauss-Legendre integrates squared quadratic jerk exactly.
     nodes, weights = np.polynomial.legendre.leggauss(3)
-    integral_t = np.concatenate([times[k]+(nodes+1)*np.diff(times)[k]/2
-                                for k in range(n-1)])
-    integral_w = np.concatenate([weights*np.diff(times)[k]/2 for k in range(n-1)])
+    h_all = np.diff(times)
+    integral_t = np.concatenate([times[k]+(nodes+1)*h_all[k]/2 for k in range(n-1)])
+    integral_w = np.concatenate([weights*h_all[k]/2 for k in range(n-1)])
     jerk = basis(times, integral_t, 3)*np.sqrt(integral_w)[:, None]
     c3 = []
     for k in range(1, n-1):
@@ -135,38 +175,64 @@ def fit(t, q, v, times, rests, weight):
         row[:3*(k+1)] += left
         row[3*k:] -= right
         c3.append(row)
-    design = np.vstack((pos, .04*vel, math.sqrt(weight)*jerk))
+    return pos, vel, jerk, c3
+
+
+def fit(t, q, v, times, rests, weight):
+    """Future boundary/rest constraints propagate across the whole motion."""
+    n = len(times)
+    pos, vel, jerk, c3 = _prepare_basis(t, times)
+    w_arr = np.broadcast_to(np.asarray(weight, float), (5, n-1))
     fitted = []
     for axis in range(5):
-        equations = list(c3)
-        target = [0.]*len(c3)
-        fixed = {0: q[0, axis], n-1: q[-1, axis]}
-        for lo, hi, level in rests[axis]:
-            fixed.update({k: level for k, x in enumerate(times) if lo-1e-8 <= x <= hi+1e-8})
-        for k, level in fixed.items():
-            for d, value in enumerate((level, 0., 0.)):
-                row = np.zeros(3*n)
-                row[3*k+d] = 1
-                equations.append(row)
-                target.append(value)
-        equations.extend((basis(times, [times[0]], 3)[0], basis(times, [times[-1]], 3)[0]))
-        target.extend((0., 0.))
-        e, b = np.asarray(equations), np.array(target)
-        scales = np.linalg.norm(e, axis=1)
-        e, b = e/scales[:, None], b/scales
-        u, s, vh = np.linalg.svd(e, full_matrices=True)
-        rank = np.count_nonzero(s > s[0]*1e-10)
-        particular = vh[:rank].T@((u[:, :rank].T@b)/s[:rank])
-        null = vh[rank:].T
-        y = np.r_[q[:, axis], .04*v[:, axis], np.zeros(len(jerk))]
-        x = particular+null@np.linalg.lstsq(design@null, y-design@particular, rcond=None)[0]
-        if np.max(abs(e@x-b)) > 1e-8:
-            raise ValueError("Inconsistent rest/continuity constraints")
-        # Eliminate numerical residue in exact rest nodes before float32.
-        for k, level in fixed.items():
-            x[3*k:3*k+3] = (level, 0, 0)
-        fitted.append(x.reshape(n, 3))
+        sys_data = _axis_system(t, q[:, axis], v[:, axis], times, rests[axis], pos, vel, jerk, c3)
+        fitted.append(_solve_axis(sys_data, w_arr[axis], n))
     return np.stack(fitted, axis=1)
+
+
+def fit_adaptive(t, q, v, times, rests, limits, *, base_weight=1e-6, max_iter=20):
+    """Per-axis, per-segment local reweighting: only smooths violating segments."""
+    n = len(times)
+    h_all = np.diff(times)
+    pos, vel, jerk, c3 = _prepare_basis(t, times)
+    fitted = []
+    weight_summary = []
+    for axis in range(5):
+        sys_data = _axis_system(t, q[:, axis], v[:, axis], times, rests[axis], pos, vel, jerk, c3)
+        seg_w = np.full(n-1, base_weight, float)
+        lim_v, lim_a, lim_j = limits[axis]
+        best_xr = None
+        for it in range(max_iter):
+            xr = _solve_axis(sys_data, seg_w, n)
+            qf = np.float32(xr[:, 0]/RAD).astype(float)*RAD
+            vf = np.float32(xr[:, 1]).astype(float)
+            af = np.float32(xr[:, 2]).astype(float)
+            c = coefficients(qf[:, None], vf[:, None], af[:, None], times)[:, 0, :]
+            ratios = np.zeros(n-1)
+            for k in range(n-1):
+                hk = h_all[k]
+                r_max = 0.
+                for d, lim_d in ((1, lim_v), (2, lim_a), (3, lim_j)):
+                    lo, hi = bernstein_bounds(poly.polyder(c[k], m=d)/hk**d)
+                    r_max = max(r_max, abs(lo)/lim_d, abs(hi)/lim_d)
+                ratios[k] = r_max
+            if float(ratios.max()) <= 1.0:
+                best_xr = xr
+                weight_summary.append(dict(axis=axis+1, iterations=it+1,
+                    min_weight=float(seg_w.min()), max_weight=float(seg_w.max())))
+                break
+            boost = np.ones(n-1)
+            for k in np.where(ratios > .98)[0]:
+                fac = max(1.6, (ratios[k]/.95)**2.2)
+                for nb, decay in ((-2, .35), (-1, .65), (0, 1.), (1, .65), (2, .35)):
+                    j = k+nb
+                    if 0 <= j < n-1:
+                        boost[j] = max(boost[j], 1.+(fac-1.)*decay)
+            seg_w = np.minimum(seg_w*boost, 10.)
+        if best_xr is None:
+            return None, weight_summary
+        fitted.append(best_xr)
+    return np.stack(fitted, axis=1), weight_summary
 
 
 def verify(points, source, library=DEFAULT_NATIVE):
@@ -220,6 +286,12 @@ def verify(points, source, library=DEFAULT_NATIVE):
                 limits_v_a_j=[list(axis) for axis in limits])
 
 
+def _points_from_fit(times, x):
+    return normalize_points([dict(at_ms=2+round(at*1000),
+        position_deg=(row[:, 0]/RAD).tolist(), velocity_rad_s=row[:, 1].tolist(),
+        acceleration_rad_s2=row[:, 2].tolist()) for at, row in zip(times, x)])
+
+
 def optimize(path, library=DEFAULT_NATIVE, *, fit_rest_endpoints=False):
     source = read_source(path, fit_rest_endpoints=fit_rest_endpoints)
     t, q, v, _ = source
@@ -229,25 +301,49 @@ def optimize(path, library=DEFAULT_NATIVE, *, fit_rest_endpoints=False):
     grid = [x/1000 for x in range(0, round(t[-1]*1000)+1, 100)
             if all(abs(x/1000-m) >= .045 for m in milestones)]
     times = np.array(sorted(set(grid+milestones+[0., float(t[-1])])))
+    limits = motion_limits(library)
     candidates = []
     best = None
-    for weight in (1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, .01):
-        x = fit(t, q, v, times, rests, weight)
-        points = normalize_points([dict(at_ms=2+round(at*1000),
-            position_deg=(row[:, 0]/RAD).tolist(), velocity_rad_s=row[:, 1].tolist(),
-            acceleration_rad_s2=row[:, 2].tolist()) for at, row in zip(times, x)])
-        report = verify(points, source, library=library)
-        feasible = bool(np.all(np.array(report["admission_v_a_j"]) <=
-                               np.array(report["limits_v_a_j"])))
-        candidates.append(dict(jerk_weight=weight, feasible=feasible,
-                               max_error_deg=max(report["max_reference_error_deg"])))
-        if feasible:
-            score = max(report["max_reference_error_deg"])
-            if best is None or score < best[0]:
-                best = (score, points, report, weight)
-            # More smoothing cannot justify an order-of-magnitude fit loss.
-            if len([c for c in candidates if c["feasible"]]) >= 2:
-                break
+    adaptive_summary = None
+
+    # Fast path: try uniform small weight first (keeps gentle motions untouched).
+    x0 = fit(t, q, v, times, rests, 1e-5)
+    pts0 = _points_from_fit(times, x0)
+    rep0 = verify(pts0, source, library=library)
+    feas0 = bool(np.all(np.array(rep0["admission_v_a_j"]) <= np.array(rep0["limits_v_a_j"])))
+    candidates.append(dict(jerk_weight=1e-5, mode="uniform", feasible=feas0,
+                           max_error_deg=max(report_err := rep0["max_reference_error_deg"])))
+    if feas0:
+        best = (max(report_err), pts0, rep0, 1e-5)
+    else:
+        # Local per-axis per-segment reweighting avoids over-smoothing the valid body.
+        xa, summary = fit_adaptive(t, q, v, times, rests, limits, base_weight=1e-6)
+        if xa is not None:
+            ptsa = _points_from_fit(times, xa)
+            repa = verify(ptsa, source, library=library)
+            feasa = bool(np.all(np.array(repa["admission_v_a_j"]) <= np.array(repa["limits_v_a_j"])))
+            candidates.append(dict(jerk_weight="adaptive", mode="per-axis-segment",
+                                   feasible=feasa, max_error_deg=max(repa["max_reference_error_deg"]),
+                                   axes=summary))
+            if feasa:
+                best = (max(repa["max_reference_error_deg"]), ptsa, repa, "adaptive")
+                adaptive_summary = summary
+
+    if best is None:
+        for weight in (3e-5, 1e-4, 3e-4, 1e-3, 3e-3, .01):
+            x = fit(t, q, v, times, rests, weight)
+            points = _points_from_fit(times, x)
+            report = verify(points, source, library=library)
+            feasible = bool(np.all(np.array(report["admission_v_a_j"]) <=
+                                   np.array(report["limits_v_a_j"])))
+            candidates.append(dict(jerk_weight=weight, mode="uniform", feasible=feasible,
+                                   max_error_deg=max(report["max_reference_error_deg"])))
+            if feasible:
+                score = max(report["max_reference_error_deg"])
+                if best is None or score < best[0]:
+                    best = (score, points, report, weight)
+                if len([c for c in candidates if c["feasible"]]) >= 2:
+                    break
     if best is None:
         raise ValueError(f"No full-duration feasible smooth fit: {candidates}")
     _, points, report, weight = best
@@ -262,6 +358,8 @@ def optimize(path, library=DEFAULT_NATIVE, *, fit_rest_endpoints=False):
         interpolation="offline-full-horizon-C3-quintic-float32",
         action_duration_ms=points[-1]["at_ms"]-2, jerk_weight=weight,
         optimization_candidates=candidates, validation=report, points=points)
+    if adaptive_summary is not None:
+        record["adaptive_jerk_weights"] = adaptive_summary
     if fit_rest_endpoints:
         record["endpoint_policy"] = "fit-rest-q-preserved-v-a-j-zero"
         record["source_endpoint_velocity_deg_s"] = (source[2][[0, -1]]/RAD).tolist()

@@ -1,5 +1,6 @@
 #include "five_dynamics.h"
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
 
 typedef struct { float x, y, z; } Vec;
@@ -116,5 +117,98 @@ bool FiveDynamics_GravityResidual(const float q[5],const float delta[5][4],float
         }
     }
     memcpy(tau,result,sizeof result);
+    return true;
+}
+
+typedef struct { int link; Vec a, b; float radius; } Capsule;
+/* Compact inner-core link capsules fitted from Ylamp URDF collision meshes [m].
+ * link=-1 is base_link; link=0..4 are link_j1..link_j5. +Y points downward. */
+static const Capsule self_capsules[7] = {
+    {-1, {0.f, .032f, 0.f},          {0.f, .032f, 0.f},         .085f}, /* 0: base_disc */
+    {-1, {0.f, .012f, 0.f},          {0.f, .048f, 0.f},         .036f}, /* 1: base_cyl */
+    { 0, {0.f, -.025f, 0.f},         {0.f, -.055f, 0.f},        .028f}, /* 2: j1_body */
+    { 1, {-.030f, .022f, .010f},     {-.140f, .016f, .016f},    .032f}, /* 3: j2_arm */
+    { 2, {-.010f, .014f, .015f},     {-.045f, .024f, .060f},    .030f}, /* 4: j3_elbow */
+    { 3, {-.005f, -.025f, .005f},    {-.012f, -.068f, .012f},   .028f}, /* 5: j4_wrist */
+    { 4, {-.010f, .027f, -.045f},    {.006f, .006f, .015f},     .080f}, /* 6: j5_shade */
+};
+static const uint8_t self_pairs[9][2] = {
+    {6,0}, {6,1}, {6,2}, {6,3},
+    {5,0}, {5,1}, {5,2},
+    {4,0}, {4,1}
+};
+static Vec sub_v(Vec a, Vec b) { return (Vec){a.x-b.x,a.y-b.y,a.z-b.z}; }
+static float clamp01(float v) { return v<0.f ? 0.f : (v>1.f ? 1.f : v); }
+static Mat mat_mul(const Mat *a, const Mat *b)
+{
+    Mat out;
+    for (int i=0;i<3;++i) {
+        const Vec r=a->row[i];
+        out.row[i]=(Vec){
+            r.x*b->row[0].x+r.y*b->row[1].x+r.z*b->row[2].x,
+            r.x*b->row[0].y+r.y*b->row[1].y+r.z*b->row[2].y,
+            r.x*b->row[0].z+r.y*b->row[1].z+r.z*b->row[2].z};
+    }
+    return out;
+}
+static float seg_seg_dist2(Vec p1, Vec q1, Vec p2, Vec q2)
+{
+    const Vec d1=sub_v(q1,p1), d2=sub_v(q2,p2), r=sub_v(p1,p2);
+    const float a=dot(d1,d1), e=dot(d2,d2), f=dot(d2,r);
+    float s=0.f, t=0.f;
+    if (a<=1e-12f && e<=1e-12f) { return dot(r,r); }
+    if (a<=1e-12f) {
+        t=clamp01(f/e);
+    } else {
+        const float c=dot(d1,r);
+        if (e<=1e-12f) {
+            s=clamp01(-c/a);
+        } else {
+            const float b=dot(d1,d2), denom=a*e-b*b;
+            s=denom>1e-12f ? clamp01((b*f-c*e)/denom) : 0.f;
+            t=(b*s+f)/e;
+            if (t<0.f) { t=0.f; s=clamp01(-c/a); }
+            else if (t>1.f) { t=1.f; s=clamp01((b-c)/a); }
+        }
+    }
+    const Vec diff=sub_v(add(p1,scale(d1,s)),add(p2,scale(d2,t)));
+    return dot(diff,diff);
+}
+bool FiveDynamics_SelfCollisionClear(const float q[5])
+{
+    if (!q) { return false; }
+    Mat R={{{1.f,0.f,0.f},{0.f,1.f,0.f},{0.f,0.f,1.f}}}, frame_r[5];
+    Vec p={0.f,0.f,0.f}, frame_p[5];
+    for (int i=0;i<5;++i) {
+        if (!isfinite(q[i])) { return false; }
+        p=add(p,rotate(&R,links[i].origin));
+        const float c=cosf(q[i]), s=sinf(q[i]);
+        Mat local;
+        for (int j=0;j<3;++j) {
+            const Vec r=links[i].fixed.row[j];
+            local.row[j]=(Vec){r.x*c+r.z*s,r.y,-r.x*s+r.z*c};
+        }
+        R=mat_mul(&R,&local);
+        frame_r[i]=R; frame_p[i]=p;
+    }
+    Vec wa[7], wb[7];
+    for (int k=0;k<7;++k) {
+        const int idx=self_capsules[k].link;
+        if (idx<0) { wa[k]=self_capsules[k].a; wb[k]=self_capsules[k].b; }
+        else {
+            wa[k]=add(frame_p[idx],rotate(&frame_r[idx],self_capsules[k].a));
+            wb[k]=add(frame_p[idx],rotate(&frame_r[idx],self_capsules[k].b));
+        }
+    }
+    for (int k=0;k<9;++k) {
+        const unsigned i=self_pairs[k][0], j=self_pairs[k][1];
+        const float lim=self_capsules[i].radius+self_capsules[j].radius;
+        if (seg_seg_dist2(wa[i],wb[i],wa[j],wb[j])<lim*lim) { return false; }
+    }
+    /* Table plane clearance (+Y is down; base bottom sits at y=+0.0587 m). */
+    for (int k=4;k<=6;++k) {
+        const float y_low=(wa[k].y>wb[k].y ? wa[k].y : wb[k].y)+self_capsules[k].radius;
+        if (y_low>.058f) { return false; }
+    }
     return true;
 }

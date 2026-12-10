@@ -1,4 +1,7 @@
 #include "five_workspace.h"
+#include "five_dynamics.h"
+#include "five_coordinates.h"
+#include "joint_coordinates.h"
 #include "five_motion.h"
 #include <math.h>
 
@@ -28,6 +31,17 @@ bool FiveWorkspace_J3Band(const double q[5],double out[2])
 {
     return FiveWorkspace_BoxJ3Band(q,q,out);
 }
+bool FiveWorkspace_CollisionClear(const double software_deg[5])
+{
+    if (!software_deg) { return false; }
+    static const float cad_offset[5] = {0.f, J2_CAD, J3_CAD, 0.f, 0.f};
+    float q_cad[5];
+    for (int i=0;i<5;++i) {
+        if (!isfinite(software_deg[i])) { return false; }
+        q_cad[i]=JointCoordinates_ModelRadians((float)software_deg[i],cad_offset[i]);
+    }
+    return FiveDynamics_SelfCollisionClear(q_cad);
+}
 bool FiveWorkspace_Line(const double a[5],const double b[5])
 {
     if (!a || !in_travel(b)) { return false; }
@@ -37,7 +51,10 @@ bool FiveWorkspace_Line(const double a[5],const double b[5])
         if (!(a[i]>=travel[i][0]-1.-FIVE_ENCODER_TOL_DEG &&
               a[i]<=travel[i][1]+1.+FIVE_ENCODER_TOL_DEG)) { return false; }
     }
-    return true;
+    /* Onboard lightweight capsule/table self-collision check at target and midpoint. */
+    double mid[5];
+    for (int i=0;i<5;++i) { mid[i]=.5*(a[i]+b[i]); }
+    return FiveWorkspace_CollisionClear(b) && FiveWorkspace_CollisionClear(mid);
 }
 bool FiveWorkspace_TrajectoryBounds(const double a[5],const double b[5],
                                     const double lo[5],const double hi[5])
