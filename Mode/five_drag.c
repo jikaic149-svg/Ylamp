@@ -47,7 +47,7 @@ bool FiveDrag_Sample(FiveDrag_State *mode,const FiveMIT_State *state,
         if (!isfinite(gravity_nm[i]) ||
             fabsf(gravity_nm[i])>g_five_mit_hw[i].model_max_nm ||
             !isfinite(next.velocity_rad_s[i])) { return false; }
-        q[i]=(float)((state->software_deg[i]+g_five_mit_hw[i].cad_offset_deg)*RAD);
+        q[i]=JointCoordinates_ModelRadians(state->software_deg[i],g_five_mit_hw[i].cad_offset_deg);
     }
     if (!FiveDynamics_GravityLoad(q,nominal_g,bending)) { return false; }
     const float dt=(uint32_t)(now-next.sampled_ms)*.001f;

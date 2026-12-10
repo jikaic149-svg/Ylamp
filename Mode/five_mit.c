@@ -1,6 +1,7 @@
 #include "five_mit.h"
 #include "five_workspace.h"
 #include "motor_config.h"
+#include "joint_coordinates.h"
 #include <math.h>
 #include <string.h>
 
@@ -95,7 +96,7 @@ static bool sample_reference(const FiveMIT_Reference *r,const FiveMIT_State *x,
             !isfinite(cfg->viscous_nm_s_rad) || cfg->viscous_nm_s_rad<0 ||
             !isfinite(cfg->smooth_rad_s) || cfg->smooth_rad_s<=0 ||
             !isfinite(cfg->model_max_nm) || cfg->model_max_nm<=0) { return false; }
-        q[i]=(float)((x->software_deg[i]+cfg->cad_offset_deg)*RAD);
+        q[i]=JointCoordinates_ModelRadians(x->software_deg[i],cfg->cad_offset_deg);
         next.motor[i]=(DM_Motor_MIT_Command_t){
             .position_rad=(float)(x->raw_rad[i]+(r->position_deg[i]-x->software_deg[i])*RAD),
             .velocity_rad_s=r->velocity_rad_s[i], .kp=cfg->kp, .kd=cfg->kd};
@@ -148,8 +149,8 @@ bool FiveMIT_Sample(const FiveMIT_Plan *p,double elapsed,const FiveMIT_State *x,
     return sample_reference(&reference,x,profile,out);
 }
 
-bool FiveMIT_SpeedFrictionTorque(unsigned axis,float reference,float nominal_g,
-                                 float bending,float *out)
+static bool friction_torque(unsigned axis,float reference,float nominal_g,
+                            float bending,float smooth,float *out)
 {
     if (!out || axis>=FIVE_AXES || !isfinite(reference) || !isfinite(nominal_g) ||
         !isfinite(bending) || bending<0) { return false; }
@@ -158,7 +159,6 @@ bool FiveMIT_SpeedFrictionTorque(unsigned axis,float reference,float nominal_g,
     const float hi=g_five_speed_friction_range_rad_s[1];
     const float k16=g_five_speed_friction_knots_rad_s[0];
     const float k48=g_five_speed_friction_knots_rad_s[1];
-    const float smooth=g_five_mit_hw[axis].smooth_rad_s;
     if (!isfinite(cfg->log_amplitude_nm) ||
         !isfinite(cfg->speed_exponent) || !isfinite(lo) || !(lo>0) ||
         !isfinite(hi) || hi<lo || !isfinite(smooth) || !(smooth>0) ||
@@ -180,14 +180,29 @@ bool FiveMIT_SpeedFrictionTorque(unsigned axis,float reference,float nominal_g,
     *out=torque;return true;
 }
 
+bool FiveMIT_SpeedFrictionTorque(unsigned axis,float reference,float nominal_g,
+                                 float bending,float *out)
+{
+    if (axis>=FIVE_AXES) { return false; }
+    return friction_torque(axis,reference,nominal_g,bending,
+                           g_five_mit_hw[axis].smooth_rad_s,out);
+}
+bool FiveMIT_ActiveFrictionTorque(unsigned axis,float reference,float nominal_g,
+                                  float bending,float *out)
+{
+    if (axis>=FIVE_AXES) { return false; }
+    return friction_torque(axis,reference,nominal_g,bending,
+        axis==0 ? g_five_j1_active_friction_smooth_rad_s : g_five_mit_hw[axis].smooth_rad_s,out);
+}
+
 static bool feedback(FiveMIT_Output *next,double elapsed,const FiveMIT_State *x,
-                      const float support_g[5],unsigned speed_mask,FiveMIT_Output *out)
+                      const float support_g[5],FiveMIT_Output *out)
 {
     if (!support_g || !out || !isfinite(elapsed) || elapsed<0 ||
         !isfinite(g_five_tracking_ramp_s) || g_five_tracking_ramp_s<0) { return false; }
     float q[5],nominal_g[5],bending[5];
     for (unsigned i=0;i<5;++i) {
-        q[i]=(float)((x->software_deg[i]+g_five_mit_hw[i].cad_offset_deg)*RAD);
+        q[i]=JointCoordinates_ModelRadians(x->software_deg[i],g_five_mit_hw[i].cad_offset_deg);
     }
     if (!FiveDynamics_GravityLoad(q,nominal_g,bending)) { return false; }
     const float blend=g_five_tracking_ramp_s>0 ?
@@ -195,22 +210,22 @@ static bool feedback(FiveMIT_Output *next,double elapsed,const FiveMIT_State *x,
     for (unsigned i=0;i<5;++i) {
         DM_Motor_MIT_Command_t *cmd=&next->motor[i];
         const FiveMIT_Tracking *gain=&g_five_mit_tracking[i];
-        const bool speed_axis=(speed_mask&(1U<<i))!=0;
-        const float kp=speed_axis ? g_five_speed_pi[i].ki : gain->kp;
-        const float kd=speed_axis ? g_five_speed_pi[i].kp : gain->kd;
         float friction=0;
         /* One TOTAL F for every active reference, including Move/Ruckig.
-         * speed_mask selects PI gains only; held/final v_ref=0 gives F=0. */
-        if (!FiveMIT_SpeedFrictionTorque(i,cmd->velocity_rad_s,
+         * All active/held axes use native tracking gains; v_ref=0 gives F=0. */
+        if (!FiveMIT_ActiveFrictionTorque(i,cmd->velocity_rad_s,
                 nominal_g[i],bending[i],&friction)) { return false; }
-        const float error=cmd->position_rad-x->raw_rad[i];
-        const float feedback=kp*error+kd*(cmd->velocity_rad_s-x->velocity_rad_s[i]);
-        cmd->torque_ff_nm+=support_g[i]-nominal_g[i]+blend*feedback+friction;
-        /* Keep formal G and actuator-side gains unchanged. */
-        cmd->kp=cmd->kd=0;
-        if (!isfinite(kp) || kp<0 || !isfinite(kd) || kd<0 ||
+        cmd->torque_ff_nm+=support_g[i]-nominal_g[i]+friction;
+        cmd->kp=blend*gain->kp;
+        cmd->kd=blend*gain->kd;
+        /* Predict total demand using this observation; the drive evaluates
+         * PD locally. Never put the same PD into torque_ff a second time. */
+        const float predicted=cmd->torque_ff_nm+
+            cmd->kp*(cmd->position_rad-x->raw_rad[i])+
+            cmd->kd*(cmd->velocity_rad_s-x->velocity_rad_s[i]);
+        if (!isfinite(cmd->kp) || cmd->kp<0 || !isfinite(cmd->kd) || cmd->kd<0 ||
             !isfinite(support_g[i]) || !isfinite(cmd->torque_ff_nm) ||
-            fabsf(cmd->torque_ff_nm)>gain->max_nm ||
+            !isfinite(predicted) || fabsf(predicted)>gain->max_nm ||
             DM_Motor_EncodeMIT(&g_motor_can_config[i],cmd,&next->frame[i])!=BSP_CAN_OK) { return false; }
     }
     *out=*next;return true;
@@ -225,16 +240,12 @@ bool FiveMIT_SampleFeedback(const FiveMIT_Plan *p,double elapsed,const FiveMIT_S
 {
     FiveMIT_Output next;FiveMIT_Axis active[5];active_profile(active);
     if (!FiveMIT_Sample(p,elapsed,x,active,&next)) { return false; }
-    unsigned mask=0;
-    for (unsigned i=0;i<5;++i) {
-        if (p->cruise_ramp_s>0 && p->end_deg[i]!=p->start_deg[i]) { mask|=1U<<i; }
-    }
-    return feedback(&next,elapsed,x,support_g,mask,out);
+    return feedback(&next,elapsed,x,support_g,out);
 }
 bool FiveMIT_SampleReferenceFeedback(const FiveMIT_Reference *r,double elapsed,
     const FiveMIT_State *x,const float support_g[5],FiveMIT_Output *out)
 {
     FiveMIT_Output next;FiveMIT_Axis active[5];active_profile(active);
     if (!sample_reference(r,x,active,&next)) { return false; }
-    return feedback(&next,elapsed,x,support_g,0,out);
+    return feedback(&next,elapsed,x,support_g,out);
 }

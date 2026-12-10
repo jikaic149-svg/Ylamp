@@ -4,12 +4,27 @@
 #include <math.h>
 
 #define JOINT_TURN_RAD 6.2831853071795864769f
+#define JOINT_RAD_PER_DEG 0.01745329251994329577
 
 /* Subtract the zero after selecting a reference branch when appropriate. */
 static inline float JointCoordinates_Angle(float raw_rad, float zero_rad)
 {
     const float angle = raw_rad - zero_rad;
     return isfinite(raw_rad) && isfinite(zero_rad) && isfinite(angle) ? angle : NAN;
+}
+
+/* Continuous reference, not unprocessed Device feedback. Keep the owner's
+ * original float subtraction followed by double unit conversion. */
+static inline double JointCoordinates_SoftwareDegrees(float reference_rad, float zero_rad)
+{
+    return (reference_rad - zero_rad) / JOINT_RAD_PER_DEG;
+}
+
+/* Profile-owned CAD offset; preserve double arithmetic and the final float
+ * conversion used by the shared dynamics model. No wrapping or clamping. */
+static inline float JointCoordinates_ModelRadians(double software_deg, double cad_offset_deg)
+{
+    return (float)((software_deg + cad_offset_deg) * JOINT_RAD_PER_DEG);
 }
 
 /* Common encoder/model mapping, independent of either Mode.

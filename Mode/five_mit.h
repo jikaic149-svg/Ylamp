@@ -11,12 +11,9 @@ typedef struct {
 } FiveMIT_Axis;
 extern const FiveMIT_Axis g_five_mit_hw[FIVE_AXES];
 typedef struct { float kp, kd, max_nm; } FiveMIT_Tracking;
-/* Active commissioning only; never used by pure G or manual impedance hold. */
+/* Native MIT gains for ALL active motion; not pure G/manual impedance hold.
+ * max_nm is a sampled predicted total budget, not a drive-internal hard cap. */
 extern const FiveMIT_Tracking g_five_mit_tracking[FIVE_AXES];
-typedef struct { float kp, ki; } FiveMIT_SpeedPI;
-/* Velocity trial axis only: kp [Nm*s/rad], ki [Nm/rad]. Effort ceilings remain
- * g_five_mit_tracking[].max_nm; zero-travel/held axes keep normal tracking. */
-extern const FiveMIT_SpeedPI g_five_speed_pi[FIVE_AXES];
 typedef struct {
     float log_amplitude_nm, speed_exponent, hinge_016, hinge_048;
 } FiveMIT_SpeedFriction;
@@ -26,6 +23,8 @@ typedef struct {
 extern const FiveMIT_SpeedFriction g_five_speed_friction[FIVE_AXES];
 extern const float g_five_speed_friction_range_rad_s[2];
 extern const float g_five_speed_friction_knots_rad_s[2];
+/* J1 ACTIVE references only; drag keeps the shared hardware smoothing. */
+extern const float g_five_j1_active_friction_smooth_rad_s;
 /* J2 log-amplitude coefficients [bend, abs nominal G], both 1/Nm.
  * PCA centering is already folded into J2 log_amplitude_nm. These nominal
  * CAD wrench proxies are not measured bearing normal forces. */
@@ -33,6 +32,8 @@ extern const float g_five_speed_friction_j2[2];
 /* Pure finite calculation; smooth reference sign, never measured sign chatter.
  * At zero reference speed the result is zero. Output unchanged on failure. */
 bool FiveMIT_SpeedFrictionTorque(unsigned axis,float reference_rad_s,
+    float nominal_gravity_nm,float bending_nm,float *torque_nm);
+bool FiveMIT_ActiveFrictionTorque(unsigned axis,float reference_rad_s,
     float nominal_gravity_nm,float bending_nm,float *torque_nm);
 /* Seconds, >=0. Active PD only; 0 disables the entry blend, not supervision. */
 extern const float g_five_tracking_ramp_s;
@@ -62,8 +63,8 @@ bool FiveMIT_Prepare(FiveMIT_Plan *plan,const double from[5],const double to[5],
 /* Finite velocity trial: ramp seconds >0, total seconds >2*ramp.
  * Plateau velocity[i] = (to[i]-from[i])*pi/180/(seconds-ramp).
  * Position is the analytic integral of the same smooth velocity reference.
- * Speed feedback uses its configured P/I, with position error providing the
- * speed-error integral. No second integrator; held axes keep normal gains. */
+ * Uses the same native MIT tracking gains as ordinary active motion,
+ * including held axes and endpoint hold; no separate speed PI selection. */
 bool FiveMIT_PrepareCruise(FiveMIT_Plan *plan,const double from[5],const double to[5],
                            double seconds,double ramp_s);
 typedef struct { double lo[5],hi[5]; bool valid; } FiveMIT_Box;
@@ -79,18 +80,19 @@ bool FiveMIT_PrepareInBox(FiveMIT_Plan *p,const FiveMIT_Box *box,const double fr
 bool FiveMIT_Sample(const FiveMIT_Plan *plan,double elapsed_s,const FiveMIT_State *state,
                     const FiveMIT_Axis profile[5],FiveMIT_Output *out);
 /* Active commissioning only: measured support G + nominal dynamics +
- * software feedback + ONE total reference-velocity F on Move/Speed/Ruckig.
- * Cruise travel axes use speed PI; ordinary moves/held axes keep their
- * position/velocity gains. Zero reference speed gives zero F, even if the
+ * ONE total reference-velocity F in torque_ff on Move/Speed/Ruckig.
+ * All active/held axes send native MIT kp/kd from g_five_mit_tracking.
+ * Zero reference speed gives zero F, even if the
  * measured joint moves; no static kick or measured-sign feedback chatter.
- * PD builds smoothly from zero over g_five_tracking_ramp_s after plan start;
+ * Native gains build from zero over g_five_tracking_ramp_s after plan start;
  * G/dynamics remain direct. No interpolation of feedback or its source time.
- * MIT gains stay zero; reject the batch before exceeding torque budgets. */
+ * MCU PD is prediction ONLY, not a second torque_ff term. Reject the batch
+ * if predicted total exceeds the original budget; not a hard drive clamp. */
 bool FiveMIT_SampleFeedback(const FiveMIT_Plan *plan,double elapsed_s,
     const FiveMIT_State *state,const float support_gravity_nm[5],FiveMIT_Output *out);
 /* Continuous ordinary-position tracking, same G/M/C/F/PD/budgets as Move.
  * elapsed_s is time from the WHOLE trajectory start, not the current knot.
- * No speed-trial PI, native-drive PD or second entry ramp. */
+ * Same native-drive PD and no second entry ramp per knot. */
 bool FiveMIT_SampleReferenceFeedback(const FiveMIT_Reference *reference,double elapsed_s,
     const FiveMIT_State *state,const float support_gravity_nm[5],FiveMIT_Output *out);
 BSP_CAN_Status_t FiveMIT_SendReference(const FiveMIT_Reference *reference,double elapsed_s,

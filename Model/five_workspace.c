@@ -51,3 +51,17 @@ bool FiveWorkspace_TrajectoryBounds(const double a[5],const double b[5],
     }
     return true;
 }
+bool FiveWorkspace_Place(const double current[5],const double lo[5],
+                         const double hi[5],double first[5])
+{
+    if (!current || !lo || !hi || !first) { return false; }
+    double next[5];
+    for (unsigned i=0;i<5;++i) {
+        const double lower=travel[i][0]-lo[i],upper=travel[i][1]-hi[i];
+        if (!isfinite(current[i]) || !isfinite(lo[i]) || !isfinite(hi[i]) ||
+            lo[i]>0 || hi[i]<0 || lower>upper) { return false; }
+        next[i]=fmax(lower,fmin(upper,current[i]));
+    }
+    for (unsigned i=0;i<5;++i) { first[i]=next[i]; }
+    return true;
+}

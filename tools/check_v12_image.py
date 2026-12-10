@@ -22,13 +22,17 @@ BRANCH = re.compile(r"\s(?:blx?|b(?:eq|ne|cs|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)?(
 
 def call_graph(disassembly):
     graph, owner = {}, None
+    def original(name):
+        # GCC may split checked entry/fast path into .part.0/.isra.N clones.
+        # Keep their actual call edges rather than treating the clone as dead.
+        return re.sub(r"\.(?:part|isra|constprop)\.\d+", "", name)
     for line in disassembly.splitlines():
         head = HEADER.match(line)
         if head:
-            owner = head[2]
+            owner = original(head[2])
             graph.setdefault(owner, set())
         elif owner and (branch := BRANCH.search(line)):
-            graph[owner].add(branch[1])
+            graph[owner].add(original(branch[1]))
     return graph
 
 
@@ -44,7 +48,8 @@ def reachable(graph, root):
 
 def check_calls(graph, velocity_loop=False, manual_drag=False,
                 continuous_trajectory=False, active_friction=False, lookaround=False,
-                common_progress=False):
+                common_progress=False, optimized_lookaround=False):
+    common_progress=common_progress or optimized_lookaround
     lookaround=lookaround or common_progress
     continuous_trajectory=continuous_trajectory or common_progress
     # FreeRTOS starts control_task by pointer; check the registration separately.
@@ -85,7 +90,9 @@ def check_calls(graph, velocity_loop=False, manual_drag=False,
     if velocity_loop:
         required["MotorUSB_Run"] += ("FiveControl_Speed",)
         required["FiveControl_Speed"] = ("FiveMIT_PrepareCruise",)
-        required["FiveMIT_SampleFeedback"] = ("FiveMIT_SpeedFrictionTorque",
+        # GCC may inline the active wrapper/kernel. Verify the reachable
+        # nonlinear amplitude/sign calculation, not an optional call boundary.
+        required["FiveMIT_SampleFeedback"] = ("expf", "logf", "tanhf",
                                              "FiveDynamics_GravityLoad")
     if manual_drag:
         required["MotorUSB_Run"] += ("FiveControl_Drag", "FiveControl_Idle", "FiveControl_Release")
@@ -100,8 +107,8 @@ def check_calls(graph, velocity_loop=False, manual_drag=False,
         required["FiveControl_Tick"] += ("FiveTrajectory_Sample", "FiveMIT_SendReference")
         required["FiveMIT_SendReference"] = ("FiveMIT_SampleReferenceFeedback", "DM_Motor_SendMIT")
     if active_friction:
-        required["FiveMIT_SampleFeedback"] = ("FiveMIT_SpeedFrictionTorque", "FiveDynamics_GravityLoad")
-        required["FiveMIT_SampleReferenceFeedback"] = ("FiveMIT_SpeedFrictionTorque",
+        required["FiveMIT_SampleFeedback"] = ("expf", "logf", "tanhf", "FiveDynamics_GravityLoad")
+        required["FiveMIT_SampleReferenceFeedback"] = ("expf", "logf", "tanhf",
                                                       "FiveDynamics_GravityLoad")
     if common_progress:
         required["MotorUSB_Run"] += ("FiveControl_TrajectoryBeginProgram","LookaroundStore_BeginProgram",
@@ -110,6 +117,9 @@ def check_calls(graph, velocity_loop=False, manual_drag=False,
         required["FiveControl_TrajectoryBeginProgram"] = ("FiveTrajectory_BeginProgram",)
         required["FiveControl_LocalTrajectoryBeginProgram"] = ("FiveTrajectory_BeginProgram",)
         required["FiveTrajectory_BeginProgram"] = ("FiveTrajectory_ValidateProgram",)
+    if optimized_lookaround:
+        required["FiveControl_Tick"] += ("FiveTrajectory_Tick",)
+        required["FiveTrajectory_PrepareStart"] = ("FiveWorkspace_Place",)
     failures = []
     for root, targets in required.items():
         calls = reachable(graph, root)
@@ -137,6 +147,13 @@ def check_calls(graph, velocity_loop=False, manual_drag=False,
         hot=reachable(graph,"FiveControl_Tick")
         if "FiveTrajectory_BeginProgram" in hot or any("CommonProgress" in name and "build" in name for name in hot):
             failures.append("common-progress planning appears in the 500Hz motion tick")
+    if optimized_lookaround:
+        if any("FiveCSV" in name and any(x in name for x in ("prepare", "append", "bounds"))
+               for name in reachable(graph, "FiveControl_Tick")):
+            failures.append("offline polynomial admission/planning appears in the motion tick")
+        for name in graph:
+            if "FiveCSV" in name and "bounds" in name and "pow" in reachable(graph, name):
+                failures.append("generic pow remains in bounded polynomial admission")
     old = {"MotorTask_Run", "J25Shadow_Tick", "CanCheck_Run", "J5Test_Run",
            "DM_Motor_Disable", "BSP_CAN_RecoverBusOff", "NVIC_SystemReset"}
     failures.extend(f"wrong control owner: {name}" for name in sorted(old & reachable(graph, "Ylamp_ControlStep")))
@@ -190,17 +207,10 @@ def support_bytes(manual_drag=False):
         raise ValueError("missing configured active tracking profile")
     gains = [[float(v.strip().rstrip("f")) for v in row.split(",")]
              for row in re.findall(r"\{([^{}]+)\}", tracking[1])]
-    if len(gains) != 5 or any(len(row) != 3 for row in gains):
+    if len(gains) != 5 or any(len(row) != 3 or not all(map(math.isfinite,row)) or
+            not (0<=row[0]<=500 and 0<=row[1]<=5 and row[2]>0) for row in gains):
         raise ValueError("invalid configured active tracking profile")
     result["g_five_mit_tracking"] = struct.pack("<15f", *(v for row in gains for v in row))
-    speed_pi = re.search(r"g_five_speed_pi\[FIVE_AXES\]\s*=\s*\{(.*?)\};", text, re.S)
-    if not speed_pi:
-        raise ValueError("missing configured finite velocity PI gains")
-    speeds = [[float(v.strip().rstrip("f")) for v in row.split(",")]
-              for row in re.findall(r"\{([^{}]+)\}", speed_pi[1])]
-    if len(speeds) != 5 or any(len(row) != 2 for row in speeds):
-        raise ValueError("invalid configured finite velocity PI gains")
-    result["g_five_speed_pi"] = struct.pack("<10f", *(v for row in speeds for v in row))
     support = re.search(r"g_five_support_gains\[FIVE_AXES\]\s*=\s*\{(.*?)\};", text, re.S)
     rows = [[float(v.strip().rstrip("f")) for v in row.split(",")]
             for row in re.findall(r"\{([^{}]+)\}", support[1])] if support else []
@@ -252,11 +262,14 @@ def support_bytes(manual_drag=False):
     if not lo<k16<k48<hi:
         raise ValueError("friction shape knots must lie inside its amplitude domain")
     for name in ("g_five_j3_gravity_scale", "g_five_j3_gravity_cosine_nm",
-                 "g_five_tracking_ramp_s"):
+                 "g_five_tracking_ramp_s", "g_five_j1_active_friction_smooth_rad_s"):
         match = re.search(name+r"\s*=\s*([-+.\deE]+)f?\s*;", text)
         if not match:
             raise ValueError(f"missing configured {name}")
         result[name] = struct.pack("<f", float(match[1]))
+    smooth, = struct.unpack("<f", result["g_five_j1_active_friction_smooth_rad_s"])
+    if not math.isfinite(smooth) or smooth<=0:
+        raise ValueError("invalid J1 active friction smoothing")
     if manual_drag:
         match = re.search(r"g_five_drag\[FIVE_AXES\]\s*=\s*\{(.*?)\};", text, re.S)
         if not match:
@@ -277,7 +290,9 @@ def support_bytes(manual_drag=False):
 
 
 def inspect(elf, binary, objdump, objcopy, velocity_loop=False, manual_drag=False,
-            continuous_trajectory=False, active_friction=False, lookaround=False, common_progress=False):
+            continuous_trajectory=False, active_friction=False, lookaround=False, common_progress=False,
+            optimized_lookaround=False):
+    common_progress=common_progress or optimized_lookaround
     lookaround=lookaround or common_progress
     def dump(*flags):
         return subprocess.check_output([objdump, *flags, elf], encoding="utf-8", errors="replace")
@@ -294,7 +309,8 @@ def inspect(elf, binary, objdump, objcopy, velocity_loop=False, manual_drag=Fals
             raise ValueError("BIN differs from ELF load image")
     asm, symbols = dump("-d"), dump("-t")
     failures = check_calls(call_graph(asm), velocity_loop, manual_drag,
-                           continuous_trajectory or lookaround, active_friction, lookaround, common_progress)
+                           continuous_trajectory or lookaround, active_friction, lookaround, common_progress,
+                           optimized_lookaround)
     if re.search(r"\b(?:FiveControl_ReverseJ3|FiveSupport_ApplyReverseJ3)\b", symbols):
         failures.append("retired J3 reverse trial present")
     if lookaround and re.search(r"\bFiveTrajectory_EntryWithin\b", symbols):
@@ -311,12 +327,17 @@ def inspect(elf, binary, objdump, objcopy, velocity_loop=False, manual_drag=Fals
             failures.append("built-in lookaround point fallback present")
         cache = re.search(r"^([\da-fA-F]+)\s+l\s+O\s+\.trajectory_buffer\s+([\da-fA-F]+)\s+trajectory$",
                           symbols, re.M)
-        if (not cache or not 0x24000000<=int(cache[1],16)<0x24050000 or
-                not 120*1024<=int(cache[2],16)<=128*1024 or
+        size_ok = (int(cache[2],16)==0x268d0 if optimized_lookaround else
+                   120*1024<=int(cache[2],16)<=128*1024) if cache else False
+        if (not cache or not 0x24000000<=int(cache[1],16)<0x24050000 or not size_ok or
                 int(cache[1],16)+int(cache[2],16)>0x24050000):
-            failures.append("32-profile cache is not in bounded AXI SRAM")
+            failures.append("trajectory state is not the reviewed bounded AXI layout")
     if common_progress:
         tables["g_five_trajectory_cruise_floor_rad_s"]=struct.pack("<d",.16)
+    if optimized_lookaround:
+        tables["g_five_trajectory_csv_reset"]=struct.pack("<3dI4x2d",.4,2.,.02,1000,.2,.1)
+        tables["g_five_trajectory_limits"]=struct.pack("<15d",
+            .8,2.,10.,.8,2.,10.,.8,4.,20.,.8,2.,10.,.8,4.,20.)
     for name, expected in tables.items():
         table = re.search(r"^([\da-fA-F]+)\s+g\s+O\s+\.rodata\s+([\da-fA-F]+)\s+"+name+"$", symbols, re.M)
         offset = int(table[1], 16) - FLASH if table else -1
@@ -331,7 +352,7 @@ def main():
     p.add_argument("bin", type=Path)
     p.add_argument("--objdump", default="arm-none-eabi-objdump")
     p.add_argument("--objcopy", default="arm-none-eabi-objcopy")
-    p.add_argument("--velocity-loop", action="store_true", help="also require native finite velocity-PI call chains")
+    p.add_argument("--velocity-loop", action="store_true", help="also require finite velocity motion and active-feedforward call chains")
     p.add_argument("--manual-drag", action="store_true", help="also require manual-drag call chains and profile")
     p.add_argument("--continuous-trajectory", action="store_true",
                    help="also require preloaded five-axis Ruckig and existing output-owner call chains")
@@ -341,12 +362,14 @@ def main():
                    help="require KEY/W25Q64 preset loader, explicit save and AXI planning cache")
     p.add_argument("--common-progress", action="store_true",
                    help="also require explicit KEY/USB common-progress program and bounded cache")
+    p.add_argument("--optimized-lookaround", action="store_true",
+                   help="require feedback reset/hold, offline quintic replay and 512-node AXI layout")
     args = p.parse_args()
     try:
         failures, digest = inspect(args.elf, args.bin, args.objdump, args.objcopy,
                                    args.velocity_loop, args.manual_drag,
                                    args.continuous_trajectory, args.active_friction, args.lookaround,
-                                   args.common_progress)
+                                   args.common_progress, args.optimized_lookaround)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         p.exit(1, f"V1.2 BLOCKED: {exc}\n")
     if failures:

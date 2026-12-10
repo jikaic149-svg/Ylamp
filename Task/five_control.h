@@ -31,8 +31,10 @@ bool FiveControl_Init(DM_Motor_t *const motors[FIVE_AXES], uint32_t now);
 void FiveControl_Tick(uint32_t now);
 const FiveControl_Status *FiveControl_StatusNow(void);
 BSP_CAN_Status_t FiveControl_Move(const double target_deg[FIVE_AXES],uint32_t duration_ms);
-/* Same owner/gates/effort/hold/exit as Move; finite single-axis velocity PI.
- * joint=1..5, nonzero signed rad/s; duration_ms >2*ramp_ms >0.
+#define FIVE_HOST_MIN_SPEED_RAD_S .06f
+/* Same native MIT owner/gates/effort/hold/exit as Move; finite single-axis reference.
+ * joint=1..5; signed rad/s >= floor in magnitude, or zero (no-op when ready).
+ * duration_ms >2*ramp_ms >0.
  * Captures all five start positions in the owner, integrates the speed reference
  * analytically and checks its endpoint against original travel. No rest gate. */
 BSP_CAN_Status_t FiveControl_Speed(unsigned joint,float velocity_rad_s,
@@ -75,6 +77,12 @@ BSP_CAN_Status_t FiveControl_Acknowledge(void); /* Explicit fault clear -> manua
  * fresh feedback -> existing gravity submission. Once per boot, no fault clear,
  * disable, reset, trajectory or automatic retry. */
 BSP_CAN_Status_t FiveControl_ReadLegacyJ3(void);
+/* Explicit one-shot warm recovery: same legacy acquisition/gates, followed by
+ * one original ACK in the motor owner only AFTER fresh five-axis G submission.
+ * No startup automation, other-axis enable, cold/reset, retry or old motion.
+ * Idle/session release cancels the pending transaction; faults never auto-clear
+ * outside this request. Old ReadLegacyJ3 remains acquisition-only. */
+BSP_CAN_Status_t FiveControl_RecoverLegacyJ3(void);
 /* Operator-confirmed *already disabled*, unloaded cold commissioning only.
  * This is not a live takeover. No reset, disable, fault clear or automatic retry. */
 BSP_CAN_Status_t FiveControl_ColdStart(void);

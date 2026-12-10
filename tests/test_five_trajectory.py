@@ -4,13 +4,14 @@ from pathlib import Path
 import struct
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
 from dm_serial import encode, TRAJ_BEGIN, TRAJ_POINT, TRAJ_START, MOTION_QUERY, TRAJ_ACK, TRAJ_RESULT, MOTION_STATE
 from five_control import Board, CONTROL_VERSION, TRAJECTORY_VERSION, MOTION_BUNDLE_VERSION, RPCRejected, ReplyTimeout
-from five_trajectory import normalize_points, pack_point, trajectory_hash, RuckigTrajectory, reference_friction
+from five_trajectory import (normalize_points, pack_point, trajectory_hash, RuckigTrajectory,
+                             reference_friction, motion_limits)
 from five_identify import REFS
 from usb_monitor import Stream
 
@@ -31,6 +32,39 @@ def motion_state(prefix, plan_id, start_id, checksum, flags=2):
     return bytes(data)
 
 
+class MotionLimitTests(unittest.TestCase):
+    def test_limits_read_the_native_table_without_preparing_a_motion(self):
+        dll = Mock()
+        dll.FiveRuckig_Version.return_value = 0x594c5302
+        values = tuple(float(i+1) for i in range(15))
+        dll.FiveRuckig_Limits.side_effect = lambda target: target.__setitem__(slice(None), values)
+        with patch("five_trajectory.ct.CDLL", return_value=dll):
+            self.assertEqual(motion_limits(), tuple(tuple(values[3*i:3*i+3]) for i in range(5)))
+        dll.FiveRuckig_Prepare.assert_not_called()
+
+    def test_unknown_native_abi_and_invalid_limits_are_not_silently_replaced(self):
+        dll = Mock()
+        dll.FiveRuckig_Version.return_value = 0
+        with patch("five_trajectory.ct.CDLL", return_value=dll):
+            with self.assertRaisesRegex(ValueError, "ABI"):
+                motion_limits()
+        dll.FiveRuckig_Limits.assert_not_called()
+        dll.FiveRuckig_Version.return_value = 0x594c5302
+        for invalid in (0., -1., math.nan, math.inf):
+            with self.subTest(invalid=invalid):
+                values = [1.]*15
+                values[7] = invalid
+                dll.FiveRuckig_Limits.side_effect = lambda target: target.__setitem__(slice(None), values)
+                with patch("five_trajectory.ct.CDLL", return_value=dll):
+                    with self.assertRaisesRegex(ValueError, "positive finite"):
+                        motion_limits()
+
+    def test_missing_native_library_has_no_hardcoded_fallback(self):
+        with patch("five_trajectory.ct.CDLL", side_effect=OSError("missing native")):
+            with self.assertRaisesRegex(OSError, "missing native"):
+                motion_limits()
+
+
 class MotionBundleTests(unittest.TestCase):
     def board(self):
         board = Board(Mock())
@@ -47,7 +81,7 @@ class MotionBundleTests(unittest.TestCase):
                 (ReplyTimeout(), False, ReplyTimeout),
                 (0x594c4201, True, None),
                 (0x594c4202, True, None),
-                (0x594c4204, False, ValueError)):
+                (0x594c4205, False, ValueError)):
             with self.subTest(reply=reply):
                 board = self.board()
                 board.motion_bundle = False
@@ -184,6 +218,25 @@ class MotionBundleTests(unittest.TestCase):
 
 
 class TrajectoryTests(unittest.TestCase):
+    def test_shared_reference_amplitudes_and_J2_anchor(self):
+        q = np.array([.9780952169918175, .6802101378412897, -1.586403062922149,
+                      2.2612885811961925, .2676031868118879])
+        amplitude = np.array([.7117427066039735, .4942644651382661, .13546638234379138,
+                              .1487658831863482, .13169751703693341])
+        smooth = np.array([.01, .02, .02, .02, .02])
+        for sign in (-1, 1):
+            velocity = np.full(5, sign*.02)
+            actual = reference_friction(q, velocity)
+            np.testing.assert_allclose(actual, sign*amplitude*np.tanh(.02/smooth), atol=3e-7)
+            self.assertAlmostEqual(reference_friction(q, np.zeros(5))[0], 0.)
+        original = reference_friction(q, np.full(5, .08))
+        np.testing.assert_allclose(original, amplitude*np.tanh(.08/smooth), atol=3e-7)
+        other = q.copy()
+        other[1] += .3
+        loaded = reference_friction(other, np.full(5, .08))
+        self.assertGreater(abs(loaded[1]-original[1]), 1e-4)
+        np.testing.assert_array_equal(loaded[[0, 2, 3, 4]], original[[0, 2, 3, 4]])
+
     def test_total_friction_reference_sign_zero_and_shape(self):
         q=np.radians([117,36,-84,113,14])
         velocity=np.array([.08,-.16,.32,-.48,.8])
@@ -195,6 +248,19 @@ class TrajectoryTests(unittest.TestCase):
         np.testing.assert_allclose(batch,np.vstack((positive,-positive)),atol=1e-12)
         with self.assertRaises(ValueError):reference_friction(q,[0]*4)
         with self.assertRaises(ValueError):reference_friction(q,[np.nan]*5)
+
+    def test_shared_knots_are_continuous_and_low_amplitude_is_frozen(self):
+        q = np.radians([117, 36, -84, 113, 14])
+        for knot in (.02, .08, .16, .48, .8):
+            left = reference_friction(q, np.full(5, knot*(1-1e-6)))
+            right = reference_friction(q, np.full(5, knot*(1+1e-6)))
+            np.testing.assert_allclose(left, right, atol=3e-6, rtol=0)
+        smooth = np.array([.01, .02, .02, .02, .02])
+        amplitude = reference_friction(q, np.full(5, .08))/np.tanh(.08/smooth)
+        for speed in (.001, .005, .01, .02, .04):
+            actual = reference_friction(q, np.full(5, speed))
+            expected = amplitude*np.tanh(speed/smooth)
+            np.testing.assert_allclose(actual, expected, atol=1e-7, rtol=0)
 
     def test_complete_upload_never_commits_or_enables(self):
         knots=normalize_points(points());count=0

@@ -30,7 +30,8 @@ EXPORT bool FiveRuckig_PrepareProgram(void *memory,const double origin[5],const 
     for (unsigned i=0;i<5;++i) { x.velocity_rad_s[i]=static_cast<float>(velocity[i]); }
     if (!FiveTrajectory_PrepareStart(s,&x) || !FiveTrajectory_Start(s,0)) { return false; }
     const auto status=FiveTrajectory_StatusNow(s);
-    *duration=status.duration_ms;std::memcpy(knots,status.knot_ms,count*sizeof(uint32_t));
+    *duration=status.duration_ms;
+    for (unsigned k=0;k<count;++k) { knots[k]=FiveTrajectory_KnotTime(s,k); }
     return true;
 }
 EXPORT bool FiveRuckig_Prepare(void *memory,const double origin[5],const double velocity[5],
@@ -51,7 +52,8 @@ EXPORT bool FiveRuckig_Prepare(void *memory,const double origin[5],const double 
     for (unsigned i=0;i<5;++i) { x.velocity_rad_s[i]=static_cast<float>(velocity[i]); }
     if (!FiveTrajectory_PrepareStart(s,&x) || !FiveTrajectory_Start(s,0)) { return false; }
     const auto status=FiveTrajectory_StatusNow(s);
-    *duration=status.duration_ms;std::memcpy(knots,status.knot_ms,count*sizeof(uint32_t));
+    *duration=status.duration_ms;
+    for (unsigned k=0;k<count;++k) { knots[k]=FiveTrajectory_KnotTime(s,k); }
     return true;
 }
 EXPORT bool FiveRuckig_SampleBatch(const void *memory,const uint32_t *ms,std::size_t count,
@@ -77,4 +79,22 @@ EXPORT void FiveRuckig_Limits(double *limits)
         limits[3*i+1]=g_five_trajectory_limits[i].acceleration_rad_s2;
         limits[3*i+2]=g_five_trajectory_limits[i].jerk_rad_s3;
     }
+}
+/* Host-only feedback lifecycle fixture. -1=failure, low byte=CSV stage,
+ * bit8=finished, bit9=confirmed actual PLAY timing. No device operations. */
+EXPORT int FiveRuckig_Tick(void *memory,uint32_t elapsed,const double position[5],
+    const double velocity[5],double q[5],double v[5],double a[5],uint32_t *duration)
+{
+    if (!memory || !position || !velocity || !q || !v || !a || !duration) { return -1; }
+    auto *state=static_cast<FiveTrajectory_State *>(memory);
+    FiveMIT_State measured{};std::memcpy(measured.software_deg,position,sizeof measured.software_deg);
+    for (unsigned i=0;i<5;++i) { measured.velocity_rad_s[i]=static_cast<float>(velocity[i]); }
+    FiveMIT_Reference sample{};bool done=false;
+    if (!FiveTrajectory_Tick(state,elapsed,&measured,&sample,&done)) { return -1; }
+    for (unsigned i=0;i<5;++i) {
+        q[i]=sample.position_deg[i];v[i]=sample.velocity_rad_s[i];a[i]=sample.acceleration_rad_s2[i];
+    }
+    const auto status=FiveTrajectory_StatusNow(state);
+    *duration=status.duration_ms;
+    return status.stage|(done ? 256:0)|(status.timing_confirmed ? 512:0);
 }

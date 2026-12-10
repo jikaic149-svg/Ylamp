@@ -1,10 +1,13 @@
 """No hardware: denser native Ruckig preset and independent storage protocol."""
 import json
+import io
+import importlib
+from contextlib import redirect_stderr
 from pathlib import Path
 import struct
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
@@ -12,11 +15,34 @@ from dm_serial import (encode, PRESET_BEGIN, PRESET_POINT, PRESET_SAVE, PRESET_Q
                        PRESET_ACK, PRESET_STATE, PRESET_DATA, MOTION_STATE)
 from five_control import Board, ReplyTimeout, decode_motion
 from five_trajectory import RuckigTrajectory, normalize_points, trajectory_hash, relative_points
-from lookaround_preset import DEFAULT, decode, provision, load_preset
+from lookaround_preset import LEGACY_DEFAULT as DEFAULT, decode, provision, load_preset
 from usb_monitor import Stream
 
 
 class LookaroundTests(unittest.TestCase):
+    def test_retired_14s_deployment_entries_stop_before_hardware(self):
+        for name in ("deploy_optimized_lookaround", "deploy_csv_settle"):
+            module = importlib.import_module(name)
+            with self.subTest(entry=name), patch("sys.argv", [name]), \
+                 patch.object(Path, "is_file", return_value=False), \
+                 patch.object(module.subprocess, "run") as run, \
+                 patch.object(module, "serial_port") as port, redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as result:
+                    module.main()
+            self.assertEqual(result.exception.code, 2)
+            run.assert_not_called()
+            port.assert_not_called()
+
+    def test_save_requires_explicit_preset_before_opening_any_port(self):
+        from lookaround_preset import main
+        with patch("sys.argv", ["lookaround_preset.py", "save", "--port", "COM36",
+                               "--backup", "unused-before.bin", "--readback", "unused-after.bin"]), \
+             patch("lookaround_preset.serial_port") as port, redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as result:
+                main()
+        self.assertEqual(result.exception.code, 2)
+        port.assert_not_called()
+
     def test_default_is_reproducible_and_program_requires_new_storage_capability(self):
         from five_cruise_plan import program_points
         from five_trajectory import pack_point

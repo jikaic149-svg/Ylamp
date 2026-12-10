@@ -65,9 +65,42 @@ static void test_common_progress_mode(void)
     assert(FiveTrajectory_AppendPoint(&mode,&point) && FiveTrajectory_PrepareStart(&mode,&x));
     FiveTrajectory_Cancel(&mode);
 }
+static void test_csv_completion_observer_reentry(void)
+{
+    static FiveTrajectory_State mode;
+    FiveMIT_State x=trajectory_center();
+    const FiveTrajectory_Program program={.kind=FIVE_TRAJECTORY_CSV_RESET,.cycles=1};
+    FiveMIT_Reference reference;bool finished=false;
+    for (unsigned round=0;round<2;++round) {
+        assert(FiveTrajectory_BeginProgram(&mode,2,&program));
+        FiveTrajectory_Point point={.at_ms=2};
+        for (unsigned i=0;i<5;++i) { point.position_deg[i]=(float)x.software_deg[i]; }
+        assert(FiveTrajectory_AppendPoint(&mode,&point));point.at_ms=202;
+        assert(FiveTrajectory_AppendPoint(&mode,&point) &&
+               FiveTrajectory_PrepareStart(&mode,&x) && FiveTrajectory_Start(&mode,0));
+        if (!round) {
+            for (unsigned i=0;i<5;++i) { x.velocity_rad_s[i]=.08f; }
+            for (uint32_t ms=2;ms<=100;ms+=2) {
+                assert(FiveTrajectory_Tick(&mode,ms,&x,&reference,&finished));
+                assert(FiveTrajectory_StatusNow(&mode).stage==FIVE_CSV_SETTLE && !finished);
+            }
+            memset(x.velocity_rad_s,0,sizeof x.velocity_rad_s);
+        } else {
+            /* Same live engine reused after cancel/prepare: no old filter state. */
+            const FiveMIT_State original=x;
+            assert(FiveTrajectory_Tick(&mode,2,&x,&reference,&finished));
+            assert(FiveTrajectory_StatusNow(&mode).stage==FIVE_CSV_HOLD);
+            assert(FiveTrajectory_Tick(&mode,1002,&x,&reference,&finished));
+            assert(FiveTrajectory_StatusNow(&mode).stage==FIVE_CSV_PLAY);
+            assert(!memcmp(&original,&x,sizeof x)); /* Observer never edits control feedback. */
+        }
+        FiveTrajectory_Cancel(&mode);
+    }
+}
 static void test_trajectory_mode(void)
 {
     test_common_progress_mode();
+    test_csv_completion_observer_reentry();
     static FiveTrajectory_State mode; /* Same bounded/static storage as MCU. */
     FiveMIT_State x=trajectory_center();
     FiveMIT_Reference r,before,after,saved_ref;
@@ -186,10 +219,13 @@ static void test_trajectory_mode(void)
     assert(FiveMIT_SampleReferenceFeedback(&r,1,&x,g,&out));
     float nominal[5],bending[5],friction;
     assert(FiveDynamics_GravityLoad(q,nominal,bending));
-    assert(FiveMIT_SpeedFrictionTorque(0,.01f,nominal[0],bending[0],&friction));
+    assert(FiveMIT_ActiveFrictionTorque(0,.01f,nominal[0],bending[0],&friction));
     assert(friction>0);
-    assert(fabsf(out.motor[0].torque_ff_nm-g[0]-.01f*g_five_mit_tracking[0].kd-friction)<1e-6f);
-    for (unsigned i=0;i<5;++i) { assert(out.motor[i].kp==0 && out.motor[i].kd==0); }
+    assert(fabsf(out.motor[0].torque_ff_nm-g[0]-friction)<1e-6f);
+    for (unsigned i=0;i<5;++i) {
+        assert(out.motor[i].kp==g_five_mit_tracking[i].kp &&
+               out.motor[i].kd==g_five_mit_tracking[i].kd);
+    }
     /* Every axis/direction: SAME ordinary-Move/Ruckig law, F exactly once.
      * Opposite measured velocity must not reverse its feedforward direction. */
     for (unsigned axis=0;axis<5;++axis) {
@@ -202,10 +238,11 @@ static void test_trajectory_mode(void)
             float dynamic[5];
             assert(FiveDynamics_Inverse(q,x.velocity_rad_s,r.acceleration_rad_s2,dynamic));
             for (unsigned i=0;i<5;++i) {
-                assert(FiveMIT_SpeedFrictionTorque(i,r.velocity_rad_s[i],
+                assert(FiveMIT_ActiveFrictionTorque(i,r.velocity_rad_s[i],
                     nominal[i],bending[i],&friction));
-                const float pd=g_five_mit_tracking[i].kd*(r.velocity_rad_s[i]-x.velocity_rad_s[i]);
-                assert(fabsf(out.motor[i].torque_ff_nm-dynamic[i]-g[i]+nominal[i]-pd-friction)<2e-6f);
+                assert(fabsf(out.motor[i].torque_ff_nm-dynamic[i]-g[i]+nominal[i]-friction)<2e-6f);
+                assert(out.motor[i].kp==g_five_mit_tracking[i].kp &&
+                       out.motor[i].kd==g_five_mit_tracking[i].kd);
                 if (i!=axis || !sign) { assert(friction==0); }
                 else { assert(sign*friction>0); }
             }
@@ -250,7 +287,7 @@ static void trajectory_control_stage(const FiveMIT_State *x,float displacement,u
     for (unsigned d=0;d<3;++d) {
         for (unsigned i=0;i<5;++i) {
             assert(FiveControl_TrajectorySet(i,d,d==0 ?
-                (float)x->software_deg[i]+(i==0 ? displacement : 0) : 0)==BSP_CAN_OK);
+                (float)x->software_deg[i]+(i==2 ? displacement : 0) : 0)==BSP_CAN_OK);
         }
     }
     assert(FiveControl_TrajectoryAppend(at)==BSP_CAN_OK);
@@ -273,6 +310,10 @@ static void test_trajectory_control(void)
     assert(FiveControl_TrajectoryStart()!=BSP_CAN_OK && !s->fault);
     assert(FiveControl_TrajectoryBegin(2)==BSP_CAN_OK);
     trajectory_control_stage(&x,.2f,1000);trajectory_control_stage(&x,.4f,2000);
+    assert(FiveControl_TrajectoryStart()==BSP_CAN_INVALID_ARG);
+    assert(s->phase==FIVE_DRAG && !s->fault && !FiveControl_TrajectoryStatus().active);
+    assert(FiveControl_TrajectoryBegin(2)==BSP_CAN_OK);
+    trajectory_control_stage(&x,4.f,1000);trajectory_control_stage(&x,8.f,2000);
     assert(FiveControl_TrajectoryStart()==BSP_CAN_OK);
     assert(FiveControl_TrajectoryStart()==BSP_CAN_NOT_READY);
     for (unsigned k=0;k<1000;++k) {
@@ -281,17 +322,23 @@ static void test_trajectory_control(void)
         assert(!s->fault && !s->limited && s->submitted==31);
         assert(s->phase==(k==999 ? FIVE_POSITION : FIVE_MOTION));
         for (unsigned i=1;i<=5;++i) {
-            assert(((motor_last_mit[i][3]&15U)<<8 | motor_last_mit[i][4])==0);
+            const unsigned kp=((motor_last_mit[i][3]&15U)<<8 | motor_last_mit[i][4]);
+            const unsigned kd=((unsigned)motor_last_mit[i][5]<<4 | motor_last_mit[i][6]>>4);
+            const unsigned expected_kp=(unsigned)(g_five_mit_tracking[i-1].kp/500.f*4095.f);
+            const unsigned expected_kd=(unsigned)(g_five_mit_tracking[i-1].kd/5.f*4095.f);
+            assert(kp<=expected_kp && kd<=expected_kd);
+            if (k>=49) { assert(kp==expected_kp && kd==expected_kd); }
         }
     }
     assert(FiveControl_KeyPress()==BSP_CAN_OK);FiveControl_Tick(test_tick+=2);
     assert(s->phase==FIVE_DRAG && !FiveControl_TrajectoryStatus().active);
+    assert_gravity_frames(s,31); /* Native active gains must not leak into drag. */
     assert(FiveControl_TrajectoryBegin(1)==BSP_CAN_OK);
     assert(FiveControl_Impedance()==BSP_CAN_OK);FiveControl_Tick(test_tick+=2);
     assert(s->phase==FIVE_IMPEDANCE && !FiveControl_TrajectoryStatus().uploading);
     FiveControl_Release();FiveControl_Tick(test_tick+=2);
     assert(FiveControl_TrajectoryBegin(1)==BSP_CAN_OK);
-    trajectory_control_stage(&x,.2f,2000);
+    trajectory_control_stage(&x,8.f,2000);
     assert(FiveControl_TrajectoryStart()==BSP_CAN_OK);
     plant_sample(0,0);FiveControl_Tick(test_tick+=2);
     assert(s->phase==FIVE_DEGRADED && s->fault && !FiveControl_TrajectoryStatus().active);
@@ -315,7 +362,7 @@ static void test_lookaround_task(void)
     for (unsigned i=0;i<5;++i) {
         raw[i]=g_joint_reference_config[i].zero_rad+anchor[i]*.0174532925199433f;
     }
-    for (unsigned k=0;k<FIVE_TRAJECTORY_CAPACITY;++k) {
+    for (unsigned k=0;k<FIVE_TRAJECTORY_RUCKIG_CAPACITY;++k) {
         lookaround_fixture[k]=(FiveTrajectory_Point){.at_ms=(k+1)*500};
         memcpy(lookaround_fixture[k].position_deg,anchor,sizeof anchor);
     }
@@ -331,7 +378,7 @@ static void test_lookaround_task(void)
     raw[0]+=.1f; /* Beyond the removed 3-degree window: use the captured origin. */
     lookaround_tick(raw);
     assert(LookaroundTask_Run(true)==BSP_CAN_OK);
-    for (unsigned i=0;i<=FIVE_TRAJECTORY_CAPACITY;++i) { lookaround_tick(raw); }
+    for (unsigned i=0;i<=FIVE_TRAJECTORY_RUCKIG_CAPACITY;++i) { lookaround_tick(raw); }
     assert(FiveControl_LocalTrajectoryOwned());
     lookaround_tick(raw);
     assert(s->phase==FIVE_MOTION && !s->fault);
@@ -350,7 +397,7 @@ static void test_lookaround_task(void)
     FiveControl_Release(); /* USB disconnect must not cancel local preparation. */
     assert(FiveControl_TrajectoryStart()==BSP_CAN_NOT_READY);
     assert(!FiveControl_TrajectoryStatus().uploading);
-    for (unsigned i=0;i<=FIVE_TRAJECTORY_CAPACITY;++i) { lookaround_tick(raw); }
+    for (unsigned i=0;i<=FIVE_TRAJECTORY_RUCKIG_CAPACITY;++i) { lookaround_tick(raw); }
     assert(FiveControl_LocalTrajectoryOwned());
     lookaround_tick(raw);
     assert(s->phase==FIVE_MOTION && !s->fault);
@@ -376,8 +423,32 @@ static void test_lookaround_task(void)
     assert(s->phase==FIVE_MOTION && FiveControl_LocalTrajectoryOwned() && !s->fault);
     assert(LookaroundTask_Run(true)==BSP_CAN_OK);lookaround_tick(raw);
     assert(s->phase==FIVE_IDLE && !FiveControl_LocalTrajectoryOwned());
-    lookaround_program=(FiveTrajectory_Program){0};lookaround_count=FIVE_TRAJECTORY_CAPACITY;
-    for (unsigned k=0;k<FIVE_TRAJECTORY_CAPACITY;++k) {
+    /* Expanded preset takes the actual FiveControl/KEY lifecycle, not only
+     * the host bridge. Constant optimized spans isolate hold/time ownership. */
+    lookaround_program=(FiveTrajectory_Program){.kind=FIVE_TRAJECTORY_CSV_RESET,.cycles=1};
+    lookaround_count=FIVE_TRAJECTORY_CAPACITY;
+    for (unsigned k=0;k<lookaround_count;++k) {
+        lookaround_fixture[k]=(FiveTrajectory_Point){.at_ms=2+20*k};
+    }
+    assert(LookaroundTask_Run(true)==BSP_CAN_OK);lookaround_tick(raw);
+    assert(s->phase==FIVE_DRAG);
+    assert(LookaroundTask_Run(true)==BSP_CAN_OK);
+    for (unsigned k=0;k<515;++k) { lookaround_tick(raw);assert(!s->fault); }
+    assert(s->phase==FIVE_MOTION && FiveControl_LocalTrajectoryOwned());
+    for (unsigned k=0;k<501;++k) { lookaround_tick(raw);assert(!s->fault); }
+    assert(s->phase==FIVE_MOTION && FiveControl_LocalTrajectoryOwned());
+    /* The encoded "zero" velocity is half an LSB, so RESET is not exactly
+     * 2ms. Let its bounded brake finish, without pretending v0 was zero. */
+    for (unsigned k=0;k<6000 && FiveControl_LocalTrajectoryOwned();++k) {
+        lookaround_tick(raw);assert(!s->fault);
+    }
+    assert(!FiveControl_LocalTrajectoryOwned());
+    /* Local completion cancels after the owner tick; the public phase is
+     * published on the following owner tick, exactly as for old presets. */
+    lookaround_tick(raw);
+    assert(s->phase==FIVE_IDLE && !FiveControl_LocalTrajectoryOwned());
+    lookaround_program=(FiveTrajectory_Program){0};lookaround_count=FIVE_TRAJECTORY_RUCKIG_CAPACITY;
+    for (unsigned k=0;k<FIVE_TRAJECTORY_RUCKIG_CAPACITY;++k) {
         lookaround_fixture[k]=(FiveTrajectory_Point){.at_ms=(k+1)*500};
         memcpy(lookaround_fixture[k].position_deg,anchor,sizeof anchor);
     }
@@ -389,12 +460,12 @@ static void test_lookaround_task(void)
     lookaround_fixture[1].position_deg[0]+=2.f;
     lookaround_tick(raw);
     assert(LookaroundTask_Run(true)==BSP_CAN_OK);
-    for (unsigned i=0;i<=FIVE_TRAJECTORY_CAPACITY+1;++i) { lookaround_tick(raw); }
+    for (unsigned i=0;i<=FIVE_TRAJECTORY_RUCKIG_CAPACITY+1;++i) { lookaround_tick(raw); }
     assert(s->phase==FIVE_DRAG && !FiveControl_LocalTrajectoryOwned() && !s->fault);
     raw[0]=original_raw;lookaround_fixture[1].position_deg[0]-=2.f;
     lookaround_tick(raw);
     assert(LookaroundTask_Run(true)==BSP_CAN_OK);
-    for (unsigned i=0;i<=FIVE_TRAJECTORY_CAPACITY+1;++i) { lookaround_tick(raw); }
+    for (unsigned i=0;i<=FIVE_TRAJECTORY_RUCKIG_CAPACITY+1;++i) { lookaround_tick(raw); }
     assert(s->phase==FIVE_MOTION && LookaroundTask_Run(true)==BSP_CAN_OK);
     lookaround_tick(raw);
     assert(s->phase==FIVE_IDLE && !FiveControl_LocalTrajectoryOwned());
@@ -402,7 +473,7 @@ static void test_lookaround_task(void)
     assert(LookaroundTask_Run(true)==BSP_CAN_OK);
     lookaround_tick(raw);
     assert(LookaroundTask_Run(true)==BSP_CAN_OK);
-    for (unsigned i=0;i<=FIVE_TRAJECTORY_CAPACITY+1;++i) { lookaround_tick(raw); }
+    for (unsigned i=0;i<=FIVE_TRAJECTORY_RUCKIG_CAPACITY+1;++i) { lookaround_tick(raw); }
     assert(s->phase==FIVE_MOTION);
     plant_sample_at(0,0,raw[0]);
     FiveControl_Tick(test_tick+=2);

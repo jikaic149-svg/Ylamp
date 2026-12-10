@@ -21,7 +21,7 @@ static struct {
     bool init, moving, at_target;
     unsigned j3_read;
     uint32_t j3_read_at;
-    bool j3_read_used;
+    bool j3_read_used, j3_finish;
     FiveDrag_State drag;
     bool return_drag;
     bool local_trajectory;
@@ -103,9 +103,9 @@ static unsigned observe(bool check_travel)
         const float quantization=(float)(FIVE_ENCODER_TOL_DEG*RAD);
         if (check_travel && (ref<r->observed_lower_rad-quantization ||
                             ref>r->observed_upper_rad+quantization)) { why|=FIVE_RANGE; }
-        c.x.software_deg[i]=(ref-r->zero_rad)/RAD;
+        c.x.software_deg[i]=JointCoordinates_SoftwareDegrees(ref,r->zero_rad);
         c.x.raw_rad[i]=f->position_rad; c.x.velocity_rad_s[i]=f->velocity_rad_s;
-        q[i]=(float)((c.x.software_deg[i]+g_five_mit_hw[i].cad_offset_deg)*RAD);
+        q[i]=JointCoordinates_ModelRadians(c.x.software_deg[i],g_five_mit_hw[i].cad_offset_deg);
         pose |= bit;
     }
     if (pose!=FIVE_ALL || oldest-newest>FIVE_MAX_SKEW_MS) { return why|FIVE_BAD_FEEDBACK; }
@@ -178,6 +178,12 @@ BSP_CAN_Status_t FiveControl_ReadLegacyJ3(void)
     c.j3_read_used=true; c.j3_read=1; c.j3_read_at=HAL_GetTick();
     return BSP_CAN_OK;
 }
+BSP_CAN_Status_t FiveControl_RecoverLegacyJ3(void)
+{
+    const BSP_CAN_Status_t rc=FiveControl_ReadLegacyJ3();
+    if (rc==BSP_CAN_OK) { c.j3_finish=true; }
+    return rc;
+}
 static void read_j3_tick(uint32_t now,unsigned why)
 {
     if (!c.j3_read) { return; }
@@ -185,7 +191,7 @@ static void read_j3_tick(uint32_t now,unsigned why)
     if ((c.s.fault & ~FIVE_BAD_FEEDBACK) || (why & ~FIVE_BAD_FEEDBACK) ||
         (c.s.fresh & others)!=others || (c.s.enabled & others)!=others ||
         !still() || now-c.j3_read_at>=FIVE_ENABLE_TIMEOUT_MS) {
-        c.j3_read=0;
+        c.j3_read=0; c.j3_finish=false;
         fault(why ? why : FIVE_BAD_FEEDBACK);
         return; /* Last acquisition command is neutral; never re-enable/retry. */
     }
@@ -200,7 +206,7 @@ static void read_j3_tick(uint32_t now,unsigned why)
         const DM_Motor_MIT_Command_t neutral={0};
         rc=DM_Motor_SendMIT(c.motor[2],&neutral); /* Legacy command-response, not 0xCC. */
     }
-    if (rc!=BSP_CAN_OK) { c.j3_read=0; fault(FIVE_TX); }
+    if (rc!=BSP_CAN_OK) { c.j3_read=0; c.j3_finish=false; fault(FIVE_TX); }
 }
 BSP_CAN_Status_t FiveControl_ColdStart(void)
 {
@@ -262,7 +268,7 @@ static void cold_tick(uint32_t now,unsigned why)
 }
 void FiveControl_Idle(void)
 {
-    if (!__get_IPSR() && c.init) { cancel(); c.cold=COLD_OFF; c.j3_read=0; }
+    if (!__get_IPSR() && c.init) { cancel(); c.cold=COLD_OFF; c.j3_read=0; c.j3_finish=false; }
 }
 void FiveControl_Release(void)
 {
@@ -272,7 +278,7 @@ void FiveControl_Release(void)
      * No observation/model computation here: USB may call with IRQs masked. */
     if (c.moving || c.at_target || c.support.impedance) { manual_idle(); }
     FiveTrajectory_Cancel(&trajectory);
-    c.cold=COLD_OFF; c.j3_read=0;
+    c.cold=COLD_OFF; c.j3_read=0; c.j3_finish=false;
 }
 BSP_CAN_Status_t FiveControl_Drag(void)
 {
@@ -358,6 +364,7 @@ static BSP_CAN_Status_t move(const double target[5],uint32_t duration,uint32_t r
      * velocity to be below the startup/legacy-handshake rest threshold. */
     if (!c.init || c.s.fault || c.moving || c.local_trajectory || c.support.test_joint || c.cold || observe(true) ||
         c.s.enabled!=FIVE_ALL || c.s.submitted!=FIVE_ALL) { return BSP_CAN_NOT_READY; }
+    if (joint && velocity==0) { return BSP_CAN_OK; } /* No motion or mode change. */
     const double seconds=duration*.001;
     double endpoint[5];
     if (joint) {
@@ -368,6 +375,16 @@ static BSP_CAN_Status_t move(const double target[5],uint32_t duration,uint32_t r
     FiveMIT_Plan plan;
     if (!(ramp ? FiveMIT_PrepareCruise(&plan,c.x.software_deg,target,seconds,ramp*.001) :
                  FiveMIT_Prepare(&plan,c.x.software_deg,target,seconds))) { return BSP_CAN_INVALID_ARG; }
+    if (!joint) {
+        for (unsigned i=0;i<FIVE_AXES;++i) {
+            /* The P/V/A quintic peaks at 15/8 of average speed. Equal wire
+             * positions represent a stationary axis, not a low-speed move. */
+            if ((float)target[i]!=(float)c.x.software_deg[i] &&
+                1.875*RAD*fabs(target[i]-c.x.software_deg[i])/seconds<FIVE_HOST_MIN_SPEED_RAD_S) {
+                return BSP_CAN_INVALID_ARG;
+            }
+        }
+    }
     FiveSupport_Gravity(&c.support);
     FiveDrag_Stop(&c.drag);
     FiveTrajectory_Cancel(&trajectory);
@@ -381,7 +398,8 @@ BSP_CAN_Status_t FiveControl_Move(const double target[5],uint32_t duration)
 }
 BSP_CAN_Status_t FiveControl_Speed(unsigned joint,float velocity,uint32_t duration,uint32_t ramp)
 {
-    if (joint<1 || joint>5 || !isfinite(velocity) || velocity==0 || !ramp) {
+    if (joint<1 || joint>5 || !isfinite(velocity) || !ramp ||
+        (velocity!=0 && fabsf(velocity)<FIVE_HOST_MIN_SPEED_RAD_S)) {
         return BSP_CAN_INVALID_ARG;
     }
     return move(NULL,duration,ramp,joint,velocity);
@@ -400,6 +418,8 @@ BSP_CAN_Status_t FiveControl_TrajectoryBegin(unsigned points)
 BSP_CAN_Status_t FiveControl_TrajectoryBeginProgram(unsigned points,const FiveTrajectory_Program *program)
 {
     if (c.local_trajectory || !trajectory_idle()) { return BSP_CAN_NOT_READY; }
+    if (program && program->kind==FIVE_TRAJECTORY_COMMON_PROGRESS &&
+        program->velocity_rad_s<FIVE_HOST_MIN_SPEED_RAD_S) { return BSP_CAN_INVALID_ARG; }
     return FiveTrajectory_BeginProgram(&trajectory,points,program) ? BSP_CAN_OK : BSP_CAN_INVALID_ARG;
 }
 BSP_CAN_Status_t FiveControl_TrajectorySet(unsigned axis,unsigned derivative,float value)
@@ -421,7 +441,8 @@ BSP_CAN_Status_t FiveControl_TrajectoryAppendPoint(const FiveTrajectory_Point *p
 static BSP_CAN_Status_t trajectory_start(void)
 {
     if (!trajectory_idle()) { return BSP_CAN_NOT_READY; }
-    if (!FiveTrajectory_PrepareStart(&trajectory,&c.x)) {
+    if (!FiveTrajectory_PrepareStart(&trajectory,&c.x) ||
+        (!c.local_trajectory && !FiveTrajectory_HostSpeedAllowed(&trajectory,FIVE_HOST_MIN_SPEED_RAD_S))) {
         return BSP_CAN_INVALID_ARG;
     }
     /* Clock starts after the one initial-state calculation; all interior
@@ -476,8 +497,12 @@ void FiveControl_LocalTrajectoryStep(const FiveTrajectory_Point *points)
     if (points && trajectory.uploading) {
         if (trajectory.count<trajectory.expected) {
             FiveTrajectory_Point target;
-            ok=FiveTrajectory_RelativePoint(&target,&points[trajectory.count],
-                &points[0],c.local_origin_deg) && FiveTrajectory_AppendPoint(&trajectory,&target);
+            if (trajectory.program.kind==FIVE_TRAJECTORY_CSV_RESET) {
+                ok=FiveTrajectory_AppendPoint(&trajectory,&points[trajectory.count]);
+            } else {
+                ok=FiveTrajectory_RelativePoint(&target,&points[trajectory.count],
+                    &points[0],c.local_origin_deg) && FiveTrajectory_AppendPoint(&trajectory,&target);
+            }
         } else { ok=trajectory_start()==BSP_CAN_OK; }
     }
     if (!ok) {
@@ -500,26 +525,30 @@ void FiveControl_Tick(uint32_t now)
     if (c.cold) { cold_tick(now,why); }
     if (c.moving || c.at_target) {
         uint32_t elapsed=now-c.start;
-        if (c.at_target || elapsed>=c.duration) { elapsed=c.duration; }
+        const bool planned=FiveTrajectory_Active(&trajectory);
+        if (!planned && (c.at_target || elapsed>=c.duration)) { elapsed=c.duration; }
         if (c.s.enabled!=FIVE_ALL) { fault(FIVE_BAD_STATE); }
         if (c.moving || c.at_target) {
             unsigned sent=0;
+            bool finished=false;
             BSP_CAN_Status_t result;
-            if (FiveTrajectory_Active(&trajectory)) {
+            if (planned) {
                 FiveMIT_Reference reference;
-                result=FiveTrajectory_Sample(&trajectory,elapsed,&reference) ?
+                result=FiveTrajectory_Tick(&trajectory,elapsed,&c.x,&reference,&finished) ?
                     FiveMIT_SendReference(&reference,elapsed*.001,&c.x,c.s.gravity_nm,c.motor,&sent) :
                     BSP_CAN_INVALID_ARG;
+                c.duration=trajectory.duration_ms;
             } else {
                 result=FiveMIT_SendSample(&c.plan,elapsed*.001,&c.x,
                     g_five_mit_hw,c.s.gravity_nm,c.motor,&sent);
+                finished=elapsed==c.duration;
             }
             if (result==BSP_CAN_OK && sent==5) {
                 c.s.submitted=FIVE_ALL;
                 /* POSITION means timed trajectory complete, feedback hold
                  * continues. Actual error is reported, never latched as a
                  * fixed-angle/settling-time fault during commissioning. */
-                if (elapsed==c.duration) { c.at_target=true; c.moving=false; }
+                if (finished) { c.at_target=true; c.moving=false; }
             } else { fault(result==BSP_CAN_INVALID_ARG ? FIVE_LIMIT : FIVE_TX); }
         }
     }
@@ -531,6 +560,19 @@ void FiveControl_Tick(uint32_t now)
         }
         FiveSupport_TestTick(&c.support,now);
         support(c.known_enabled);
+    }
+    if (c.j3_finish) {
+        if ((c.s.fault & ~FIVE_BAD_FEEDBACK) || (why & ~FIVE_BAD_FEEDBACK) ||
+            now-c.j3_read_at>=FIVE_ENABLE_TIMEOUT_MS) {
+            c.j3_finish=false; /* No deferred clear after a failed transaction. */
+        } else if (!c.j3_read && !why && c.s.gravity_valid &&
+                   c.s.fresh==FIVE_ALL && c.s.enabled==FIVE_ALL &&
+                   c.s.submitted==FIVE_ALL && still()) {
+            /* Submission, not just model validity/RPC acceptance, precedes ACK.
+             * Consume first: even an original ACK refusal is never retried. */
+            c.j3_finish=false;
+            (void)FiveControl_Acknowledge();
+        }
     }
     if (now-c.query>=FIVE_QUERY_MS) {
         c.query=now;

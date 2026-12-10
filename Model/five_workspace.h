@@ -19,6 +19,12 @@ bool FiveWorkspace_Line(const double start[5], const double end[5]);
  * may extend the envelope to that start, never farther outward. */
 bool FiveWorkspace_TrajectoryBounds(const double start[5],const double end[5],
                                     const double minimum[5],const double maximum[5]);
+/* User-authorized rigid translation of an entire relative motion envelope.
+ * Pick the nearest feasible first pose to current, with the existing inset.
+ * Does not clip samples, fold encoder turns or certify geometric clearance.
+ * All arrays are required; output is unchanged on failure. */
+bool FiveWorkspace_Place(const double current[5],const double relative_minimum[5],
+                         const double relative_maximum[5],double first[5]);
 #ifdef __cplusplus
 }
 #endif

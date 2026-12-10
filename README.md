@@ -4,9 +4,47 @@
 
 ## 当前版本
 
+- **最新实板 `2924B869`：J3 原生主动 Kp 8，Kd 0.5。** 上位机主动速度低速在准入层拒绝，零速、持姿、轨迹起止瞬时过零和本地 KEY 不触发新门禁。实机 J3 `+0.03 rad/s` 拒绝，无位置码变化；`±0.06 rad/s` 各匀速 4 s 完成并健康交回 `IDLE` 纯 G。全量离线验证、写入回读和单次按需 J3 恢复均已完成。[当前进度](process.md)、[实测复核](build/v12-j3-kp8-minspeed006-arm-20261210/test_j3_006_01/verification.json)。
+
+- **历史基线 `48186496`（共享摩擦）**：其部署当时 UID／旧894F／1MiB备份／完整写后与不停核运行回读一致；15份证据独立复核通过。部署即时快照为 DEGRADED／fault1／fresh27／enabled27／submitted0／G无效、J3 count0，其它四台 state1；不是当前板端状态。[部署复核](build/v12-shared-friction-arm-20261207/deployment01/verification.json)、[记录](history/2026-12-08/process.md)。
+
+- **五轴共享摩擦更新候选48186496，离线验证完成，未烧录**：.08参考幅值约[.712,.494,.135,.149,.132]Nm，J2锚定本次采样姿态并保留原受载关系，所有轴保留原速度形状。删除旧ACTIVE低速覆盖项，主动和原有拖动F消费者统一共享幅值；原助力启用轴／比例、J1主动/拖动平滑差异、纯G/KEY、Kp/Kd／G/M/C／预算不变。45/45主机、142/142 Python、30400条C/NumPy及旧新缩放对照、ARM／完整门禁／24组不变参数通过。全局使用局部估计不是全域标定通过；实际板端仍下方894FCDD6，本轮无硬件操作。[记录](history/2026-12-08/process.md)。
+
+- **最新实板Kd版894FCDD6已完成J2/J4实测及复核，当前健康纯G，Kp没有增加**：仍J2 Kp30/Kd4.5、J4 Kp6/Kd.5，其余参数不变。两轴各22.5秒、±.02／±.08rad/s，最长同码ms J2 [488,696,22,26]／J4 [320,434,82,132]。较旧6D401CE5速度误差RMS均减小，但J2低档回程和J4高档回程平台更长、位置滞后未全面改善。J2起姿J3差+.612°，J4起姿较接近但仍单轮，不称严格因果AB。23185行源数据／同native／指标／SHA独立复核通过，末291301ms为IDLE／31/31/31／fault0／limited0／Gage0，J3 count142728，COM／Node退出；本任务没有恢复／ACK／使能／烧录／调参。刷后4510ms缺J3状态现为历史，不再等待一般修复或测试许可。[本轮核验](build/v12-j2-j4-kd-arm-20261207/test_j2_j4_01/verification.json)、[部署](build/v12-j2-j4-kd-arm-20261207/deployment01/result.json)、[记录](history/2026-12-07/process.md)。
+
+- **当前实板6D401CE5，用户修复后J2/J4低速实测及复核完成，健康纯G**：仍J2 Kd＝3.5、主动原生MIT Kp/Kd、J1/J3/J5局部低速F候选，J2/J4摩擦及G／拖动／KEY不变。J2／J4各22.5秒，+.02／−.02／+.08／−.08rad/s最长同码分别[530,546,30,32]／[480,474,134,100]ms；J2高档本轮较好、低档仍约半秒平台，J4无明确整体改善。旧新J4/J5起姿差约10.5°/17°，非严格同姿态AB。23179条源回包／同native／统计／SHA复核通过，末2612505ms为IDLE／31/31/31／fault0／limited0／Gage0、五台state1，COM／Node退出；本轮没有恢复／ACK／刷写／调参或自动追加扫描。刷后4502ms未恢复状态为历史，不再等待J3修复。45/45主机、142/142 Python、C对照及ARM／门禁为新版部署前验证，预测预算仍不是驱动内部硬限矩。[本轮核验](build/v12-active-native-pd-arm-20261207/test_j2_j4_01/verification.json)、[部署回执](build/v12-active-native-pd-arm-20261207/deployment01/result.json)、[记录](history/2026-12-07/process.md)。
+
+- **12-07最新：J2～J5低速首轮及J2重测全部完成，参数不变、健康交G。** 各次22.5秒、±.02／±.08rad/s、匀速6／6／2／2秒；共57941条选中轴源记录／465健康运动状态，原始／同核／独立统计及SHA核验通过。J2重测低档平台728／882ms（首轮776／710），长平台再次出现；J3起姿差1.2458°，不称严格全姿态重复。仍5E1C／J1主动.01及其它轴原.02，无新恢复／改参／刷写，测试工具17/17定向和141/141回归通过；无活动运动。[四轴结果](build/v12-other-joints-low-speed-20261206/results.json)、[J2重测](build/v12-other-joints-low-speed-20261206/j2_retest01/results.json)、[核验](build/v12-other-joints-low-speed-20261206/verification.json)、[记录](history/2026-12-07/process.md)。
+
+- **12-06最新：5E1C新.01平滑的70.5秒复测完成，当前健康纯G。** 恢复入口实读已健康，未发送恢复或ACK；test01起姿范围拒绝无运动，用户明确重试后的test02完整执行并健康交G。±.02平台496／444ms、±.08为88／66ms，位置滞后减小但未见停顿改善；构型与旧轮不同，非严格AB。35524条原始／同核参考、独立统计和13份SHA通过。保留新参数，不自动回滚或继续加力；下方刷后缺J3与旧版测试均为历史。[结果](build/v12-j1-friction-smooth-arm-20261206/test02/results.json)、[复核](build/v12-j1-friction-smooth-arm-20261206/test02/audit.json)、[记录](history/2026-12-06/process.md)。
+
+- **12-06：J1主动摩擦平滑试验版5E1C已烧录，复测因刷后缺J3暂停。** 仅J1主动参考用.01rad/s，手拖仍.02、其它轴／G／PD／预算不变；F(.02)约.677335N·m。45/45 C、139/139 Python、ARM／门禁、原25组参数／ABI及完整备份／镜像回读通过。当前最后状态DEGRADED／27/27/0／fault1／J3 count0／G无效，未恢复／ACK／启控或运动；下方Kd4测试是旧5CC5结果，不能冒称新平滑效果。[部署](build/v12-j1-friction-smooth-arm-20261206/deployment01/result.json)、[复核](build/v12-j1-friction-smooth-arm-20261206/deployment01/verification.json)、[记录](history/2026-12-06/process.md)。
+
+- **12-06：J1 Kd＝4的70.5秒实测已完成，健康交纯G。** 保留5CC5／原参数，35521条原始反馈与同核参考／统计及SHA已复核，138/138 Python通过。±.02rad/s最长同码414／402ms，±.08为72／48ms；低速间歇跟随尚未解决。起姿与Kd3轮不同，不作严格因果AB，不自动再调参或运动。[测试结果](build/v12-j1-kd4-test-20261206/results.json)、[复核](build/v12-j1-kd4-test-20261206/audit.json)、[记录](history/2026-12-06/process.md)。
+
+- **12-06：J3恢复代码离线收尾完成，未新烧录。** MCU沿用5CC5单请求／一次原ACK流程；电脑端已健康直返、恢复完成及部署最终确认统一要求真实J3反馈计数和五轴新鲜state1反馈，不只依据控制状态位。C/C++45/45、Python138/138通过，覆盖失败／取消后迟到反馈不延迟清错或重使能。本轮无硬件操作，不能替代今日实机验收，详见[记录](history/2026-12-06/process.md)。
+
+- **12-02主机／纽约12-01：板端单请求J3恢复版5CC5已烧录，本次刷后完整恢复已实测通过。** [固件](build/v12-j3-recovery-arm-20261202/ylamp_v12_five_axis.bin)297956B，J1软件Kd仍4，25组原物理／控制参数逐项一致；45/45 C、136/136 Python及完整镜像门禁通过。显式op16能力245=`0x594C4A02`，scope3/field43/value`0x4A335253`请求一次；[FiveControl](Task/five_control.c)复用原中性MIT／必要时至多一次FC，确认本tick五轴真实G成功提交后至多调用一次原ACK。原500ms／静止／每boot一次条件不变；其它故障、超时、取消、断会话不重试或延迟清错。旧253／11仍只取数，普通上电／connect／status不自动使能或恢复。
+
+  [部署入口](tools/deploy_j1_kd3.py)的`--recovery-firmware`保留UID／旧镜像／1MiB备份／完整写后与运行回读门禁，并核对公有ARM ABI与全部25组原参数；独占`post_flash_recovery.jsonl`防失败后重放。主机只发一次完整恢复请求、不另补ACK，接收窗口保留遥测，完成后另作200ms纯接收确认。**本次终态DRAG／31/31/31／fault0／limited0／Gage0，J3 count114／五台state1及新鲜反馈，未断电重启、未启动轨迹。** [部署回执](build/v12-j3-recovery-arm-20261202/deployment01/result.json)、[恢复结果](build/v12-j3-recovery-arm-20261202/deployment01/post_flash_recovery_result.json)。只证明本次已授权烧录后的单次恢复通过，普通断电上电和重复热重启未额外验收；之前电脑端补救失败保留在[日档](history/2026-12-02/process.md)，不再作为当前结果。退役旧环顾入口／预设不因这次授权重新部署或播放。
+
+- **12-01 旧14秒环顾已从本地素材中撤回，不再作为默认动作。** 按用户要求将旧CSV及`lookaround_optimized.json`／`lookaround_imported_14s.json`移入回收站，可恢复；导出器不再生成该旧CSV，通用`save`必须显式指定`--preset`，不自动换成另一动作。两个冻结历史部署入口在该素材缺失时明确退出，历史证据／备份与通用轨迹功能保留。**未连接设备，板上先前误存的sequence5旧预设未删除或改写；“先不部署”继续有效。** 策略与CSV不是一一对应，见下方[对应关系](#交互策略与csv素材对应)及[当日日档](history/2026-12-01/process.md)。
+
+- **12-01 最新纠正：随机待机版本未部署，停止后续写板。** 用户选择不改速度后，我误将14秒单动作（其本地预设现已撤回）保存为sequence5／141节点／FNV `31AA41C4`／slot0，而用户明确所指是今天的随机待机策略。整区／缓存回读一致只证明数据写入，不能称请求完成；无播放，16秒旧slot1与写前备份保留，未擅自回滚。最近实读健康IDLE／31/31/31／fault0，固件仍219D。网页才有随机环顾／张望、球／音乐／手势调度；当前板端没有。截图与本地HTML动作时长也有差异，先盘点和对齐版本，不再按同名CSV猜选。[当前进度](process.md)、[实际写入回执](build/v12-lookaround-import-20261201/result.json)、[策略核对](history/2026-12-01/process.md)。
+
+- **12-01 已部署16秒单次小幅待机动作，未试播。** 分享包 `learned-idle-zero-reference.csv` 全481帧拟合为 [161节点预设](config/idle_learned_16s.json)，首尾平滑到静止，保持16秒与首尾位置，不新增零点；最大参考变化.590°，不是无损重放。外置Flash序号4／FNV `F0F20080`／slot1，128KiB备份及整区回读、MCU缓存逐字节核对通过；原14秒所在slot0保持不变。94项Python通过，固件仍219D、前后健康DRAG／31/31/31／fault0。当前姿态首帧CAD报告`part0/part1`相交，因此没有START、换姿态、恢复或使能，不能据保存成功直接在该姿态播放。[部署回执](build/v12-idle-motion-20261201/result.json)、[日档](history/2026-12-01/process.md)。
+
+- **12-01 第一阶段重构完成，固件字节保持219D。** 优化器删除15个手写限额，改读原生C表；关节／模型角转换集中复用；默认USB隐藏旧双轴设置，旧CAN／USART1兼容保留。新38/38 C、90项Python、离线GUI、ARM／完整门禁通过，旧核113616个参考采样／1500份噪声回放完全一致。新BIN／ELF与原219D同SHA；追加烧录授权后普通SWD核UID／两次整应用回读亦逐字节相同，因此未重复擦写／复位或启动运动。[进度](process.md)、[日档](history/2026-12-01/process.md)及[只读核验回执](build/v12-angle-refactor-arm-20261201/live_verify_01/probe.log)。
+
+- **11-30 01:15（UTC+08）停稳滤波版219D已部署。** BIN297388 B／SHA `219D6ACE3D965EDEAFEA43FEAC1FDB3E0CECC03A93DCFAB0B176F0791F6A5062`，仅完成判定对|v|做200ms低通，并检查候选一秒持位期间位置跨度≤.1°；原始控制反馈、原2°／.02rad/s／1000ms、轨迹及全局限额不改。38/38主机、86项相关Python、ARM／门禁，UID／旧F7／1MiB备份／完整写后及两次运行回读通过；141节点预设和旧槽逐字节保留。[部署回执](build/v12-csv-settle-arm-20261130/deployment_04/result.json)。随后用户反馈只有J1明显，约01:19只读实测已健康IDLE／31/31/31／fault0，保留的CSV记录DONE／confirmed，说明主时钟已完成；不是五轴实际跟随通过。原动作总摆幅65／1／1／10／3°，需播放期间目标／实际对照才能判断其余轴是否漏跟。本任务没有恢复／使能／播放，不认领外部操作；[当前进度](process.md)及[日档](history/2026-11-30/process.md)。
+
+- **修正前F7紫灯不播放的历史原因：** F7已进入本地MOTION且五轴31/31/31、fault0；主动作未进PLAY，卡在复位后的SETTLE/HOLD。当时要求所有轴位置误差≤2°且瞬时速度≤.02rad/s连续1s，J3/J4/J5速度反馈跳动反复重置计时。80次／9.639s采样中位置基本稳定、速度数值落在协议量化格上；数据支持速度估计／量化抖动，但不是全时域零运动证明。该次仅诊断，已由顶部219D局部完成滤波修正；紫灯仍表示整个本地动作流程，不等同PLAY。[诊断记录](history/2026-11-30/process.md)。
+
+- **2026-11-30 00:32（UTC+08）优化新版已烧录，配套新预设已保存并核验（历史）。** F7C83694…／296836 B，UID／旧5A68／1MiB备份／完整写后及两次不停核应用回读一致；[部署结果](build/v12-csv-reset-arm-20261129/deployment_03/result.json)。当时`lookaround_optimized.json`为141节点／完整14 s，sequence3／FNV `3503AA07`，128KiB整区及MCU缓存核对通过，旧8KiB字节未变；该本地素材现已按用户要求撤回，历史备份保留。流程：单终点有界复位→反馈合格固定目标持位1 s→完整动作；PC全段C3拟合／前视，执行只回放五次多项式，最多512节点，旧Ruckig仍32。38/38 C、80项Python、ARM／镜像门禁、有限CAD／名义预算通过；24组原参数不变。J1最大参考改动1.267°、其它≤.195°，不是无损重放或实际误差。**本次末次DEGRADED/fault1、fresh27/enabled27/submitted0，旧J3尚无新反馈，未自动取J3／ACK／启控／播放；不能称已健康可运动。** 真实跟随／手感尚未验收，见[当前进度](process.md)及[11-30日档](history/2026-11-30/process.md)。
+
 - **Git：代码已本地提交，推送尚未成功。** 共同进度实现及验证记录主提交为`a1cb8f38460e7eaa8e3208135462324a70e20121`；本次GitHub连接超时/重置，未确认远端更新。网络恢复后须核远端再正常推送，不能将本地提交当成已上传；[当前进度](process.md)。build原始记录、固件和备份仍只在本地。
 
-- **当前实板为5A68共同进度版，配套W25Q64 v2预设已保存。** 2026-11-27主机20:49／纽约07:49完成烧录，290620 B，SHA `5A68FBC4CE969E2E6395FE0778BFF4F4825AE1DE161DBC92CDD3D1BCED114495`；UID、旧3830核验、1 MiB备份、完整写后与两次不停核运行回读通过。预设32点/3周期/14212ms、sequence2/FNV `C3B5FD64`，8 KiB整区读回和MCU缓存一致。用户移入J5并离开行程后，已完成一次3周期实测，末937970 ms健康DRAG/31/31/31/fault0/limited0；运动前后整读仍5A68，无活动动作、工具退出。最大角误差为J3 .019487 rad；中高速参考段最长同编码平台32 ms，但低速起停仍有至240 ms，不能称彻底不卡顿。3830不同构型/78s仅作历史，不作严格AB，详见[当前进度](process.md)、[实测结果](build/v12-common-progress-arm-20261127/effect_01/results.json)和[日档](history/2026-11-27/process.md)。
+- **前版5A68共同进度版及W25Q64 v2预设（11-27历史，已由顶部F7替换）。** 2026-11-27主机20:49／纽约07:49完成烧录，290620 B，SHA `5A68FBC4CE969E2E6395FE0778BFF4F4825AE1DE161DBC92CDD3D1BCED114495`；UID、旧3830核验、1 MiB备份、完整写后与两次不停核运行回读通过。预设32点/3周期/14212ms、sequence2/FNV `C3B5FD64`，8 KiB整区读回和MCU缓存一致。首轮3周期之后，按用户新任务额外完成3种姿态、每种3周期及3次转姿；22:00／纽约09:00末协议4244455 ms健康DRAG/31/31/31/fault0/limited0，全部工具退出、无活动轨迹。三组正式周期最大角误差为.82°/1.44°/1.84°；统一`.02 rad/s`口径最长同编码平台162/94/128 ms，慢速转姿J2另有至540 ms平台，不能称所有姿态/全部运动完全不卡顿。前后整读仍5A68，原v2缓存及G/F/PD/PI/行程/预算不改，无刷写、恢复或启控。详见[当前进度](process.md)、[多姿态结果](build/v12-common-progress-arm-20261127/multi_pose_01/results.json)及[日档](history/2026-11-27/process.md)；[首轮记录](build/v12-common-progress-arm-20261127/effect_01/results.json)保留，旧3830不同构型/78s不作严格AB。
 
 - **共同进度新版已部署并完成首轮3周期实测，用户实感“比昨天那组优化了非常多”。** 原始CSV统一`.02 rad/s`运动判据后，最长同编码平台从316/492/134/214/206降到56/54/52/66/64 ms，按轴累计≥100 ms平台323→0，四轴位置RMS下降47%～81%；J3 RMS略升而峰值下降，J5速度RMSE仍升高。以整体显著改善为主要工程结论，残余局部项不触发自动调参或重测；完整定义/差异见[日档](history/2026-11-27/process.md)。修改前基线为`1665de0da62ab5809450220dcf0395e679325034`；当前实现及部署、实测和对比记录纳入本次用户要求的Git上传，状态见[当前进度](process.md)。[解析核](Algorithm/common_progress.hpp)使用共同进度S过渡＋160ms解析连续平均，q/v/a同源且jerk连续；[新W25Q64模板](config/lookaround.json)为32个校验点＋显式规划参数、3周期/14212ms，五轴巡航绝对值约[.5222,.2089,.4178,.5222,.1880]rad/s，半幅[.5,.2,.4,.5,.18]rad。KEY与主动上传共用[Mode](Mode/five_trajectory.cpp)，以实际起点q/v衔接，不在途经点重新规划；本次为USB PROGRAM同核执行，不冒称实体KEY触发验收。保留旧Ruckig接口及原G/F/PD/行程/力矩/故障处理；不是任意弯路径全局优化或实机完全不卡顿证明。本次已显式保存并完整回读v2，旧v1槽保留，不依赖自动升级。下面旧版条目为阶段历史，不覆盖本条或process.md。
 
@@ -110,26 +148,42 @@
 
 [FiveControl](Task/five_control.c) 统一处理模式切换、反馈检查和输出提交。`WAIT` 是等待状态；故障时维持 `DEGRADED`，撤销主动输出，只按原故障策略保留可提交的重力支撑。显式 `ACK` 通过原检查后才回 `DRAG`。
 
-板载 RGB 每 500 ms 显示当前状态：蓝＝等待，绿＝纯重力，青＝手动拖动，黄＝阻抗，白＝普通主动运动，橙＝轨迹结束后保持端点，红＝故障（优先显示）。按 KEY 后，左右张望真正进入播放才替换为紫色；只准备轨迹或检查拒绝时不亮紫色。正常结束或健康期间取消后回到纯重力绿灯。
+板载 RGB 每 500 ms 显示当前状态：蓝＝等待，绿＝纯重力，青＝手动拖动，黄＝阻抗，白＝普通主动运动，橙＝轨迹结束后保持端点，红＝故障（优先显示）。KEY本地流程进入MOTION即紫色，包括复位、停稳等待、一秒持位及主动作PLAY，不能仅凭紫色判断主动作已开始；只准备轨迹或检查拒绝时不亮紫色。正常结束或健康期间取消后回到纯重力绿灯。
 
-### W25Q64 左右张望预设
+### W25Q64 动作预设
 
-[lookaround.json](config/lookaround.json) 是从原始 30 Hz CSV 首个 8 秒周期每 8 帧取样的 32 点模板（含静止入场点与减速收尾点），保留原摆幅、1.5 倍时长与名义 16 秒，不只是对旧 10 点重复细分。新相对起点版在 KEY 接受时捕获当前五轴软件角 `q_key`，逐点使用 `q_target = q_key + (q_template - q_template_first)`，首点和末点目标均为本次捕获点；v/a 和相对毫秒不变。原模板角只表示动作形状，不再要求手动摆到 `[131,-1,19,116,14]°` 附近，首点 ±3° 检查已从新源码删除。每次触发重新捕获，准备和播放期间原点不跟随反馈漂移。原 32 点线格式/FNV 不变，无须因此重写 W25Q64。
+最近核实的板端预设仍为误存的旧14秒动作，sequence5／141节点；删除本地文件不会删除板端数据。其本地源CSV和两个生成预设已移入回收站，通用工具不再有默认动作，`save`必须显式传`--preset`。`deploy_optimized_lookaround.py`／`deploy_csv_settle.py`仅保留冻结历史配方与离线辅助函数，缺少已撤回的旧输入时在任何硬件访问前退出，不能把其它动作改名套用。[idle_learned_16s.json](config/idle_learned_16s.json) 的sequence4／161节点／16 s数据仍保留在另一槽，但也不代表随机策略已接入。[优化工具](tools/optimize_lookaround.py)与CSV执行核继续保留；旧[lookaround.json](config/lookaround.json)是不同的32点共同进度兼容预设，不是此次删除的65／1／1／10／3°动作。
 
-与 USB 主动运动共用同一个 `trajectory_start()`、`FiveTrajectory`、Ruckig 五轴同步、逐轴行程/v/a/jerk 检查及 `FiveMIT_SendReference` 输出。平移后的每个点和段内极值仍须通过原检查，不裁剪越界目标、不扩大机械范围；输入实测 q/v 规划首段，不增加全轴静止门槛。中间点保留速度和加速度，不逐点停稳；段时长仍是下限。正常结束/KEY 取消/USB 本地所有权/故障交接不变；“末点回起点”是规划目标，不是实际精确到位保证。各版部署状态见顶部和 `process.md`。
+KEY与USB共用`FiveTrajectory`和唯一`FiveControl`输出。新kind2先用整条连续包络求最近可行首姿态，每轴固定平移包含首点／所有中间点／末点；不改行程或零点、不裁剪。复位只有一个终点，Ruckig各轴独立有界制动／先到保持，不编排多点复位。219D起只在完成判定中对速度幅值做200ms一阶低通，初值取实际|v|而非0；反馈位置误差≤2°且低通幅值≤.02rad/s时固定目标连续持位1000ms，候选持位内逐轴位置min/max跨度还须≤.1°，期间不满足则重新计时。正负速度不相消，控制环仍使用原始反馈；无新故障／超时或重规划。之后所选动作时钟才开始（最近保存的是14 s，另一保留动作16 s）。原G/F/M/C、增益／预算／KEY取消／USB本地所有权／失效出口不变。主动作固定时间，不沿用旧Ruckig“段时长下限”的伸时语义；原kind0/1仍保留原行为。参考停稳不是独立机械零速度证明。
 
-[LookaroundStore](Task/lookaround_store.c) 独占 `0x7fa000～0x7fbfff` 两个 4 KiB 槽，位置历史 `0x7fc000～0x7fdfff` 不动。64 B 版本/坐标签名/序号/长度/CRC32/FNV/提交头和每点 64 B 显式小端数据；先写正文并完整读回、再提交并完整读回，重启选择最新有效槽。非空陌生槽不擦除。无有效预设时 KEY 拒绝播放，不用内置旧点兜底。开机在电机供电前只读加载；播放前分拍预计算，运行时只采样 RAM 中的 Ruckig 缓存。32 段规划状态放 CPU 专用 AXI SRAM，不引入 heap、线程、另一条 CAN 输出或自动恢复。
+CSV导入识别完整五轴`J*_position_deg`或`J*_position_offset_deg`列，单位仍为度；两组同时完整或缺失时拒绝，不新增全局动作零参考。默认要求源首尾速度为0；截取的移动端点只有显式`generate-csv --fit-rest-endpoints`才拟合到静止，并在JSON中保留源端点导数／拟合策略／误差。16 s待机使用此选项，最大参考变化.590°；这是对源轨迹的平滑修改，不是把源速度标签改成0。保存并不证明当前姿态能播放：12-01实读姿态CAD首帧已有相交见证，本轮没有实机试播。
+
+[LookaroundStore](Task/lookaround_store.c)使用`0x7c0000～0x7dffff`两个64KiB新槽，最多512节点；旧`0x7fa000～0x7fbfff`双4KiB槽仅加载／回退、不擦写，位置历史`0x7fc000～0x7fdfff`不动。旧v1/v2继续只允许32点；新v3为128B头＋44B kind2计划＋64B/节点。CRC／坐标签名／序号／FNV及60处提交标记保留：完整正文回读后才提交，再整读确认，重启选最新有效槽，陌生非空槽不格式化。AXI执行区静态有界；扩大节点不扩大旧Ruckig32条缓存，无heap／新增线程或另一条CAN输出。
 
 工具 [lookaround_preset.py](tools/lookaround_preset.py) 的 `save` 仅上传与保存，绝不启动运动；必须提供全分区烧前备份及完整读回的新路径：
 
 ```text
 python tools/lookaround_preset.py status --port COM36
-python tools/lookaround_preset.py save --port COM36 --preset config/lookaround.json --backup build/.../preset_before.bin --readback build/.../preset_after.bin
+python tools/lookaround_preset.py generate-csv --csv "../Ylamp-分享包/learned-idle-zero-reference.csv" --output build/.../idle_candidate.json --fit-rest-endpoints
+python tools/lookaround_preset.py save --port COM36 --preset config/idle_learned_16s.json --backup build/.../preset_before_128KiB.bin --readback build/.../preset_after_128KiB.bin
 ```
 
-原 USB 会话/CRC/序号/500 ms 时效保留；新能力 `op16/field246=0x594c5001`。`0x1c/0x1d/0x1e` 的 BEGIN/POINT/SAVE 复用运动三种布局，但使用独立 preset_id，绝不调用运动 START；`0x1f` 只读状态，`0x20` 只读此 8 KiB 分区，保存 ACK 丢失仅查询、不重发。响应 `0x9c/0x9f` 为 40 B，`0xa0` 为 244 B。USB 运动批量能力升级 `0x594c4202`，状态 244 B 可带 32 个 knot_ms；Python 仍可读取旧 `0x594c4201` 的 180 B 状态。J3 继续用旧 MIT 命令应答取数，存储命令不取 J3、不使能或 ACK。
+原USB会话／CRC／序号／500ms时效保留；当前存储能力field246=`0x594c5003`，运动field247=`0x594c4204`。新`0x25/0x26`为u16点数／索引的PROGRAM/POINT，SAVE仍`0x1e`；独立preset_id，绝不调用START。`0x1f`只读状态，`0x20`读128KiB新分区，offset bit31仅选择旧8KiB只读备份，不开放任意Flash地址。保存ACK丢失仅查询、不重放。40B状态flags bits8–9/10–11/12–13分别补充staged/expected/loaded_count高2位；低8位原标志不变。J3旧MIT取数／启控／ACK不因保存命令而发生。
 
 `five_control.py --port COM36 idle` 选择 `IDLE`，对应原 op16 field7，状态编码 `1` 不变；旧记录的 `GRAVITY` 是同一输出。该命令可以取消当前动作或保持，不会使能、失能或清错。旧双轴模式与临时 J3 反向试验已移除；单次旧 J3 反馈获取未改。
+
+### 交互策略与CSV素材对应
+
+策略描述“何时选择／如何响应”，CSV只提供固定动作；当前文件不能按行一一配对，也没有完整随机策略已接板。
+
+| 交互策略 | 现有CSV关联 | 尚缺或不能推断的部分 |
+| --- | --- | --- |
+| 无球随机待机 | `idle-lookaround-trial-zero-reference.csv`、`learned-idle-zero-reference.csv`均属待机类候选 | 两份不是已标注的58%环顾／42%小动作成对分支；不能擅自各配一个概率。旧14秒环顾已淘汰，不能补位。 |
+| 有球自主反应 | 无独立对应CSV | 球状态输入、四分支选择、避免重复与调度；网页虚拟球不等于实体检测。 |
+| 球互动 | 无独立对应CSV | 看球／接近／推球／庆祝／收回动作及球位置／接触反馈。 |
+| 音乐舞动 | `learned-music-zero-reference.csv`与`learned-music-upright-calibrated.csv` | 同一音乐记录的相对／直立坐标及J4幅度版本，不是两种舞风，也不足以对应三档或实时节拍。 |
+| 表情动作 | 没有独立标注的好奇／开心／点头CSV | 待机里有小幅动作不等于已拆出三个可选手势；切片需明确边界。 |
+| 人工控制 | 不绑定某份固定CSV | 由关节／保存姿态／时间轴及暂停恢复接口产生目标。 |
 
 ## 五轴公式与坐标
 
@@ -182,9 +236,9 @@ J3是旧协议，失能静默不等于通信坏；仅走唯一所有者的显式
 
 主动采样期间不要另开COM36状态/控制会话：会话交接可能取消轨迹。`POSITION`只表示轨迹计时结束并继续反馈保持，不是实际到位证明。删除小角度/Move静止门槛的源码已随本次镜像部署，但没有新增运动验收；行程、力矩、失联及温度处理仍保留。
 
-### 多点运动 USB 批量协议（源码候选）
+### 多点运动 USB 批量协议
 
-连接后用旧 `op16/scope0/field247` 查询能力，当前源码为 `0x594C4203`；客户端仍兼容旧`4201/4202`，但不会向旧板降级发送新共同进度计划。默认BEGIN仍使用旧Ruckig；显式PROGRAM才使用新解析核，二者共用2ms输出、主动G/F/PD与原退出。先完整暂存、验证点数和FNV-1a，再单独显式启动；上传本身不启动，每点仍只有一次请求，播放时不再上传点位。
+连接后用`op16/scope0/field247`查询能力，当前为`0x594C4204`；客户端读取兼容旧4201/2/3，但向不支持新类型的板拒绝上传，不降级重塑新动作。默认BEGIN用旧Ruckig，PROGRAM kind1用共同进度，WIDE_PROGRAM kind2用电脑优化的固定时间五次节点，均共用2ms输出／主动G/F/PD及原退出。先完整暂存／验证点数和FNV，再单独显式启动；上传本身不启动。
 
 沿用原帧头、CRC16 和 8 字节会话。表中长度为 payload，不含 7 字节帧开销；整数和 IEEE 754 binary32 均小端。每个请求以 `session[8], id:u32` 开头，前三种再带 `tick_ms:u32`（近期板时）。
 
@@ -193,18 +247,22 @@ J3是旧协议，失能静默不等于通信坏；仅走唯一所有者的显式
 | `0x18` BEGIN · 17 B | `count:u8`（1–32）；请求 ID 成为计划 ID，旧Ruckig语义不变 | `0x98` ACK · 24 B |
 | `0x21` PROGRAM · 61 B | `count:u8`，再跟44B计划：`kind:u32=1, cycles:u32, amplitude_rad[5]:f32, scalar_v:f32, scalar_a:f32, scalar_j:f32, half_window_s:f32` | `0x98` ACK · 24 B |
 | `0x19` POINT · 85 B | `plan_id:u32, index:u8`（从 0 开始），再跟 `at_ms:u32, q[5], v[5], a[5]`；单位 ms、软件度、rad/s、rad/s² | `0x98` ACK · 24 B |
+| `0x23` WIDE_PROGRAM · 62 B | `count:u16`（2–512）＋44B计划：kind2、cycles1、九个float保留为零 | `0x98` ACK · 24 B |
+| `0x24` WIDE_POINT · 86 B | `plan_id:u32, index:u16`＋同一64B q/v/a节点；首点at_ms2、首末v/a0，连续能力／接缝在接受前检查 | `0x98` ACK · 24 B |
 | `0x1A` START · 24 B | `plan_id:u32, checksum:u32`；仅允许启动本会话中同 ID、点数完整、校验值一致的计划 | `0x99` RESULT · 244 B |
 | `0x1B` QUERY · 12 B | 无；查询使用独立 ID，不改变写命令序号 | `0x9A` STATE · 244 B |
 
 回包均回显会话、请求 ID 和返回码。ACK 带已存点数、目标点数、轨迹标志、计划 ID 和累计校验值；RESULT/STATE 共用布局，带控制阶段、掩码、故障、板时、重力、轨迹标志与点数、计划/启动 ID、校验值、实际起点 q/v 和生效路点时刻。它们在同一次应用线程轮询中生成，不等于各轴 CAN 源同一时刻采样；启动回包也不证明控制环已经发出首帧。
 
+4204中轨迹flags低2位仍为uploading/active，bits2–3补count高2位、bits4–5补expected高2位。STATE字节21/22为kind/cycles，23为kind2阶段（RESET1/SETTLE2/HOLD3/PLAY4/DONE5）；PLAY前duration/knot时刻只是名义值，实际hold完成后锁定并更新。STATE始终最多返回前32个knot_ms，宽计划并未截短；Python显式给出`knot_ms_truncated`，不把短回包当作完整512时刻。旧kind0/1线格式不变。
+
 共同进度计划的FNV先覆盖44B计划，再覆盖所有64B点；旧Ruckig校验不变。RESULT/STATE原预留字节21/22表示kind/cycles，32个时刻仍在116起始的u32数组。新类型的首点是2ms模板原点标记、v/a=0；其余点必须与解析曲线一致。它们是计划见证，不是固定时间逐段发送指令；真实启动捕获最新q/v，用有限七次修正衔接，起止/换向允许连续过零，不独立夹速度。
 
-### W25Q64共同进度预设（源码候选）
+### W25Q64旧共同进度预设（兼容格式）
 
-分区仍为`0x7fa000～0x7fbfff`双4KiB槽，与历史分区分离。旧v1的64B头＋64B点仍可读；新v2使用128B头，64起保存44B显式计划，32/36/40字段为头长、计划CRC、计划尺寸；原CRC/校准签名/60处提交标记、旧槽回退、陌生非空区不擦除和逐步写后核验均保留。不在启动时自动写入/升级，也没有内部点表回退。
+旧`0x7fa000～0x7fbfff`双4KiB槽仅保留读取；v1的64B头＋64B点、v2的128B头＋44B kind1均可回退。v2头64起保存计划，32/36/40字段为头长／计划CRC／计划尺寸。显式保存旧格式也写到新的64KiB双槽，不修改旧分区；不在启动时自动迁移或格式化。
 
-存储能力field246为`0x594C5002`；新`0x22`使用与PROGRAM相同61B载荷，只暂存外置Flash计划，不开始运动，后续POINT/SAVE沿用原类型。`lookaround_preset.py save`必须给出新的备份与回读路径；SAVE ACK仅表示受理，须等sequence/hash确认并完整回读分区。
+旧field246=`0x594C5002`、`0x22`的61B kind1 PROGRAM仍兼容，POINT/SAVE沿用原类型；目前能力已升5003，kind2须用新宽类型。SAVE ACK仅表示受理，必须等sequence/hash确认并完整回读分区，`save`要求新备份／回读路径。
 
 `lookaround_preset.py generate-common --cycles 3 --output <新JSON路径>`从编译配置读取默认值并由同版native核验证，无硬件动作；生成17周期可用于偏长主动计划。`Board.trajectory_upload(points, program=program)`使用新类型且不会启动；启动仍是独立显式请求。既有实测工具的旧镜像身份绑定没有自动放宽，部署后须先核实际镜像/现场初态再测试。巡航最低.16为新计划的能力约束，保持轴可零速，起停与换向必经过零；实际补偿/最大角误差与连续性须实机验证。
 
@@ -213,6 +271,8 @@ J3是旧协议，失能静默不等于通信坏；仅走唯一所有者的显式
 ## 构建与验证
 
 在 `code/` 运行；需要CMake 3.22+、Ninja和可运行的本机GCC。Windows须保证编译器及其运行库在PATH。Python数值测试需要NumPy，硬件工具另需串口依赖；本轮不安装依赖。
+
+Python优化／回放从同版native库读取C运动限额，不再维护Python副本。默认库路径保持原219D构建；使用独立构建验证时，先将 `YLAMP_TRAJECTORY_NATIVE` 设为该构建的 `libfive_ruckig_native.dll` 完整路径。此变量只选择电脑端离线库，不选择设备或启动运动。
 
 ```powershell
 cmake -S . -B build/host -G Ninja -DBSP_HOST_TEST=ON

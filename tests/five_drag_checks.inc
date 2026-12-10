@@ -182,7 +182,7 @@ static void test_drag_control(void)
         target[i]=(s->reference_rad[i]-g_joint_reference_config[i].zero_rad)/
             .01745329251994329577;
     }
-    target[1]+=.2;
+    target[1]+=2;
     FiveMIT_Plan expected_plan;
     double from[5];
     for (unsigned i=0;i<5;++i) {

@@ -30,7 +30,7 @@ static USART_TypeDef uart_instances[10];
 /* Task/ownership fixture only; real NOR persistence is tested separately. */
 static FiveTrajectory_Point lookaround_fixture[FIVE_TRAJECTORY_CAPACITY];
 static bool lookaround_loaded=true;
-static unsigned lookaround_count=FIVE_TRAJECTORY_CAPACITY;
+static unsigned lookaround_count=FIVE_TRAJECTORY_RUCKIG_CAPACITY;
 const FiveTrajectory_Point *LookaroundStore_Points(unsigned *count)
 {
     if (count) { *count=lookaround_count; }
@@ -1482,6 +1482,13 @@ int main(int argc, char **argv)
     if (argc==2 && strcmp(argv[1],"five-j3-read-timeout")==0) { test_j3_read("timeout"); return 0; }
     if (argc==2 && strcmp(argv[1],"five-j3-read-cancel")==0) { test_j3_read("cancel"); return 0; }
     if (argc==2 && strcmp(argv[1],"five-j3-read-tx")==0) { test_j3_read("tx"); return 0; }
+    if (argc==2 && strcmp(argv[1],"five-j3-recover")==0) { test_j3_read("recover-ok"); return 0; }
+    if (argc==2 && strcmp(argv[1],"five-j3-recover-neutral")==0) { test_j3_read("recover-neutral"); return 0; }
+    if (argc==2 && strcmp(argv[1],"five-j3-recover-timeout")==0) { test_j3_read("recover-timeout"); return 0; }
+    if (argc==2 && strcmp(argv[1],"five-j3-recover-cancel")==0) { test_j3_read("recover-cancel"); return 0; }
+    if (argc==2 && strcmp(argv[1],"five-j3-recover-release")==0) { test_j3_read("recover-release"); return 0; }
+    if (argc==2 && strcmp(argv[1],"five-j3-recover-tx")==0) { test_j3_read("recover-tx"); return 0; }
+    if (argc==2 && strcmp(argv[1],"five-j3-recover-submit-tx")==0) { test_j3_read("recover-submit-tx"); return 0; }
     if (argc==2 && strcmp(argv[1],"five-wire")==0) { return five_wire_stream(); }
     if (argc==2 && strcmp(argv[1],"can-start-failure")==0) { test_can_start_failure(); return 0; }
     if (argc == 2 && strcmp(argv[1], "can-motor-config") == 0) {

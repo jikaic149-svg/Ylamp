@@ -7,8 +7,10 @@ import re
 import struct
 
 FIELDS = ("position_deg", "velocity_rad_s", "acceleration_rad_s2")
-CAPACITY = 32
-DEFAULT_NATIVE = Path(__file__).resolve().parents[1]/"build/v12-common-progress-host-20261127/libfive_ruckig_native.dll"
+CAPACITY = 512
+RUCKIG_CAPACITY = 32
+DEFAULT_NATIVE = Path(os.environ.get("YLAMP_TRAJECTORY_NATIVE",
+    Path(__file__).resolve().parents[1]/"build/v12-csv-settle-host-20261130/libfive_ruckig_native.dll"))
 PROGRAM_FIELDS = ("amplitude_rad", "velocity_rad_s", "acceleration_rad_s2", "jerk_rad_s3", "half_window_s")
 
 
@@ -17,8 +19,8 @@ def normalize_program(program=None):
         program = dict(kind=0, cycles=0, amplitude_rad=[0]*5, velocity_rad_s=0,
                        acceleration_rad_s2=0, jerk_rad_s3=0, half_window_s=0)
     kind, cycles = program["kind"], program["cycles"]
-    if (type(kind) is not int or kind not in (0, 1) or type(cycles) is not int or
-            not (1 <= cycles <= 32 if kind else cycles == 0)):
+    if (type(kind) is not int or kind not in (0, 1, 2) or type(cycles) is not int or
+            not (cycles == 1 if kind == 2 else 1 <= cycles <= 32 if kind else cycles == 0)):
         raise ValueError("Invalid explicit trajectory program kind/cycles")
     values = list(program["amplitude_rad"])+[program[key] for key in PROGRAM_FIELDS[1:]]
     if len(values) != 9 or not all(math.isfinite(float(v)) for v in values):
@@ -27,10 +29,10 @@ def normalize_program(program=None):
         values = list(struct.unpack("<9f", struct.pack("<9f", *values)))
     except (OverflowError, struct.error) as exc:
         raise ValueError("Program does not fit float32") from exc
-    if not all(map(math.isfinite, values)) or (kind and (min(values[5:]) <= 0 or values[8] > 1)):
+    if not all(map(math.isfinite, values)) or (kind == 1 and (min(values[5:]) <= 0 or values[8] > 1)):
         raise ValueError("Invalid finite planning parameters")
-    if not kind and any(values):
-        raise ValueError("Legacy program must be entirely zero")
+    if kind != 1 and any(values):
+        raise ValueError("Legacy/CSV program fields must be entirely zero")
     return dict(kind=kind, cycles=cycles, amplitude_rad=values[:5],
                 **dict(zip(PROGRAM_FIELDS[1:], values[5:])))
 
@@ -59,6 +61,26 @@ def default_program(library=DEFAULT_NATIVE):
         data = (ct.c_uint8*44)()
         dll.FiveRuckig_DefaultProgram(data)
         return unpack_program(bytes(data))
+    finally:
+        if directory is not None:
+            directory.close()
+
+
+def motion_limits(library=DEFAULT_NATIVE):
+    """Read the five SI v/a/jerk triplets from the selected native C config."""
+    directory = os.add_dll_directory("C:/msys64/ucrt64/bin") if os.name == "nt" else None
+    try:
+        dll = ct.CDLL(str(Path(library).resolve()))
+        dll.FiveRuckig_Version.restype = ct.c_uint32
+        if dll.FiveRuckig_Version() != 0x594c5302:
+            raise ValueError("Native trajectory ABI mismatch")
+        dll.FiveRuckig_Limits.argtypes = [ct.POINTER(ct.c_double)]
+        dll.FiveRuckig_Limits.restype = None
+        values = (ct.c_double*15)()
+        dll.FiveRuckig_Limits(values)
+        if not all(math.isfinite(value) and value > 0 for value in values):
+            raise ValueError("Expected positive finite native motion limits")
+        return tuple(tuple(values[3*i:3*i+3]) for i in range(5))
     finally:
         if directory is not None:
             directory.close()
@@ -96,7 +118,10 @@ def reference_friction(q_cad_rad, velocity_rad_s):
             cfg[:, 2]*np.maximum(0, np.log(speed/k16))+
             cfg[:, 3]*np.maximum(0, np.log(speed/k48)))
     loga[:, 1] += load[0]*bend[:, 1]+load[1]*abs(nominal_g[:, 1])
-    result = np.exp(loga)*np.tanh(v/HW[:, 4])
+    smooth = HW[:, 4].copy()
+    smooth[0] = float(np.float32(re.search(
+        r"g_five_j1_active_friction_smooth_rad_s\s*=\s*([-+.\deE]+)f?\s*;", text)[1]))
+    result = np.exp(loga)*np.tanh(v/smooth)
     if not np.isfinite(result).all():
         raise ValueError("Nonfinite friction demand")
     return result[0] if scalar else result
@@ -105,7 +130,7 @@ def reference_friction(q_cad_rad, velocity_rad_s):
 def normalize_points(points):
     points = list(points)
     if not 1 <= len(points) <= CAPACITY:
-        raise ValueError(f"Expected 1..{CAPACITY} complete future Ruckig states")
+        raise ValueError(f"Expected 1..{CAPACITY} complete future states")
     checked, previous = [], 0
     for point in points:
         at = point["at_ms"]
@@ -178,6 +203,8 @@ class RuckigTrajectory:
         self.np = np
         self.points = normalize_points(points)
         self.program = normalize_program(program)
+        if self.program["kind"] != 2 and len(self.points) > RUCKIG_CAPACITY:
+            raise ValueError("Legacy planners retain their 32-point cache limit")
         origin = np.asarray(origin_deg, float)
         if origin.shape != (5,) or not np.isfinite(origin).all():
             raise ValueError("Expected finite captured origin")
@@ -242,3 +269,33 @@ class RuckigTrajectory:
                 len(ms),*(x.ctypes.data_as(dp) for x in (q,v,a))):
             raise ValueError("Native Ruckig sample rejected")
         return (q[0], v[0], a[0]) if scalar else (q, v, a)
+
+    def tick(self, elapsed_ms, measured_deg, measured_velocity_rad_s):
+        """No hardware: drive the real Mode's feedback-dependent lifecycle."""
+        np = self.np
+        if type(elapsed_ms) is not int or not 0 <= elapsed_ms < 2**32:
+            raise ValueError("Expected unsigned elapsed milliseconds")
+        position = np.ascontiguousarray(measured_deg, dtype=float)
+        velocity = np.ascontiguousarray(measured_velocity_rad_s, dtype=float)
+        if (position.shape != (5,) or velocity.shape != (5,) or
+                not np.isfinite(position).all() or not np.isfinite(velocity).all()):
+            raise ValueError("Expected five finite measured positions and velocities")
+        dp = ct.POINTER(ct.c_double)
+        function = self.dll.FiveRuckig_Tick
+        function.argtypes = [ct.c_void_p, ct.c_uint32, dp, dp, dp, dp, dp, ct.POINTER(ct.c_uint32)]
+        function.restype = ct.c_int
+        q, v, a = [np.empty(5, float) for _ in range(3)]
+        duration = ct.c_uint32()
+        flags = function(self.state, elapsed_ms, position.ctypes.data_as(dp), velocity.ctypes.data_as(dp),
+                         *(x.ctypes.data_as(dp) for x in (q, v, a)), ct.byref(duration))
+        if flags < 0:
+            raise ValueError("Native feedback lifecycle rejected input")
+        self.duration_ms = duration.value
+        if self.program["kind"] == 2 and flags & 512:
+            first = self.points[0]["at_ms"]
+            action = duration.value-(self.points[-1]["at_ms"]-first)
+            self.knot_ms = [action+p["at_ms"]-first for p in self.points]
+            self.times = np.r_[0, self.knot_ms]*.001
+        return dict(position_deg=q, velocity_rad_s=v, acceleration_rad_s2=a,
+                    stage=flags & 255, finished=bool(flags & 256),
+                    timing_confirmed=bool(flags & 512), duration_ms=duration.value)

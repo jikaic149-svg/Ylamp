@@ -6,6 +6,7 @@
 #include "yummy_imu.h"
 #include "five_history.h"
 #include "lookaround_store.h"
+#include "lookaround.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -38,7 +39,12 @@ const LookaroundStore_Status *LookaroundStore_StatusNow(void) { return &preset; 
 bool LookaroundStore_Begin(unsigned n)
 { preset=(LookaroundStore_Status){.flags=LOOKAROUND_READY|LOOKAROUND_UPLOADING,.expected=n};return n<=32 && n>0; }
 bool LookaroundStore_BeginProgram(unsigned n,const FiveTrajectory_Program *program)
-{ return FiveTrajectory_ValidateProgram(program) && LookaroundStore_Begin(n); }
+{
+    if (!FiveTrajectory_ValidateProgram(program) ||
+        n>(program->kind==2 ? 512U : 32U) || n<2) { return false; }
+    preset=(LookaroundStore_Status){.flags=LOOKAROUND_READY|LOOKAROUND_UPLOADING,.expected=n};
+    return true;
+}
 bool LookaroundStore_Append(unsigned index,const uint8_t bytes[64])
 { (void)bytes;if (index!=preset.staged_count) { return false; }++preset.staged_count;return true; }
 bool LookaroundStore_Save(uint32_t checksum)
@@ -61,6 +67,7 @@ void FiveControl_Release(void)
 BSP_CAN_Status_t FiveControl_ColdStart(void) { ++actuator_calls;return BSP_CAN_OK; }
 BSP_CAN_Status_t FiveControl_Acknowledge(void) { ++actuator_calls;return BSP_CAN_OK; }
 BSP_CAN_Status_t FiveControl_ReadLegacyJ3(void) { ++actuator_calls;return BSP_CAN_OK; }
+BSP_CAN_Status_t FiveControl_RecoverLegacyJ3(void) { ++actuator_calls;return BSP_CAN_OK; }
 BSP_CAN_Status_t FiveControl_Drag(void) { ++actuator_calls;return BSP_CAN_OK; }
 BSP_CAN_Status_t FiveControl_Impedance(void) { ++actuator_calls;++impedance_calls;return BSP_CAN_OK; }
 BSP_CAN_Status_t FiveControl_ImpedanceTest(unsigned joint,float offset)
@@ -80,7 +87,8 @@ BSP_CAN_Status_t FiveControl_TrajectoryBegin(unsigned count)
 { trajectory=(FiveTrajectory_Status){.expected=count,.uploading=true};return BSP_CAN_OK; }
 BSP_CAN_Status_t FiveControl_TrajectoryBeginProgram(unsigned count,const FiveTrajectory_Program *program)
 {
-    if (!FiveTrajectory_ValidateProgram(program)) { return BSP_CAN_INVALID_ARG; }
+    if (!FiveTrajectory_ValidateProgram(program) ||
+        count>(program->kind==2 ? 512U : 32U) || count<2) { return BSP_CAN_INVALID_ARG; }
     const BSP_CAN_Status_t rc=FiveControl_TrajectoryBegin(count);
     trajectory.program=*program;trajectory.checksum=FiveTrajectory_ProgramHash(program);
     ++program_begin_calls;
@@ -90,12 +98,20 @@ BSP_CAN_Status_t FiveControl_TrajectorySet(unsigned axis,unsigned derivative,flo
 { assert(axis<5 && derivative<3 && isfinite(value));return BSP_CAN_OK; }
 BSP_CAN_Status_t FiveControl_TrajectoryAppend(uint32_t at)
 {
-    trajectory.knot_ms[trajectory.count++]=at;
+    if (trajectory.count<FIVE_TRAJECTORY_RUCKIG_CAPACITY) {
+        trajectory.knot_ms[trajectory.count]=at;
+    }
+    ++trajectory.count;
     trajectory.duration_ms=at;return BSP_CAN_OK;
 }
 BSP_CAN_Status_t FiveControl_TrajectoryAppendPoint(const FiveTrajectory_Point *point)
 {
     const unsigned index=trajectory.count;
+    if (trajectory.program.kind==FIVE_TRAJECTORY_CSV_RESET) {
+        assert(index<512 && point->at_ms==2+20*index);
+        ++point_calls;trajectory.checksum=point_hash;
+        return FiveControl_TrajectoryAppend(point->at_ms);
+    }
     assert(index<2 && point->at_ms==1000U*(index+1));
     for (unsigned i=0;i<5;++i) {
         assert(point->position_deg[i]==i+index+.25f);
@@ -171,7 +187,7 @@ static void point_payload(uint8_t *p,unsigned index)
 static void motion_frame(uint8_t type,unsigned id,const uint8_t *body,unsigned length,
                          bool wrong_session,bool corrupt)
 {
-    uint8_t frame[92]={0xa5,0x5a,1,type,(uint8_t)(12+length),1,2,3,4,5,6,7,8};
+    uint8_t frame[93]={0xa5,0x5a,1,type,(uint8_t)(12+length),1,2,3,4,5,6,7,8};
     if (wrong_session) { frame[5]^=1; }
     set32(frame+13,id);
     if (length) { memcpy(frame+17,body,length); }
@@ -306,8 +322,9 @@ int main(void)
     memcpy(input,session,sizeof session);head=sizeof session;tail=0;
     assert(!MotorUSB_Run() && !MotorUSB_Run() && !actuator_calls);
     assert(reliable(1,0,252,0)==BSP_CAN_OK && u32(output+21)==MOTOR_CRUISE_VERSION);
-    assert(reliable(2,0,13,5000)==BSP_CAN_NOT_READY && !actuator_calls);
-    const float speed=-.08f;uint32_t speed_bits;memcpy(&speed_bits,&speed,4);
+    const float low=.059999f;uint32_t low_bits;memcpy(&low_bits,&low,4);
+    assert(reliable(2,4,12,low_bits)==BSP_CAN_INVALID_ARG && !actuator_calls);
+    const float speed=-.06f;uint32_t speed_bits;memcpy(&speed_bits,&speed,4);
     assert(reliable(3,4,12,speed_bits)==BSP_CAN_OK);
     assert(reliable(4,0,14,1000)==BSP_CAN_OK);
     assert(reliable(5,0,13,5000)==BSP_CAN_OK && actuator_calls==1);
@@ -376,7 +393,7 @@ int main(void)
     memcpy(input,session,sizeof session);head=sizeof session;tail=0;
     assert(!MotorUSB_Run() && !MotorUSB_Run());
     assert(reliable(1,0,247,0)==BSP_CAN_OK && u32(output+21)==MOTOR_MOTION_BUNDLE_VERSION);
-    uint8_t payload[73]={0};
+    uint8_t payload[74]={0};
     const uint8_t *reply;
     set32(payload,test_tick);payload[4]=2;
     motion_frame(0x18,2,payload,5,true,false);assert(!MotorUSB_Run());
@@ -479,7 +496,7 @@ int main(void)
     motion_frame(MOTOR_USB_PRESET_READ,1000,payload,4,false,false);assert(!MotorUSB_Run());
     reply=motion_response(MOTOR_USB_PRESET_DATA,1000,244);
     assert(!reply[12] && reply[13]==224 && reply[20]==255 && !u32(reply+16));
-    set32(payload,8192);
+    set32(payload,FIVE_LOOKAROUND_BYTES);
     motion_frame(MOTOR_USB_PRESET_READ,1001,payload,4,false,false);assert(!MotorUSB_Run());
     assert(motion_response(MOTOR_USB_PRESET_DATA,1001,244)[12]==BSP_CAN_INVALID_ARG);
     assert(actuator_calls==motors_before && trajectory_starts==2);
@@ -499,6 +516,41 @@ int main(void)
     motion_frame(MOTOR_USB_PRESET_PROGRAM,39,payload,49,false,false);
     (void)MotorUSB_Run();assert(!MotorUSB_Run());
     assert(!motion_response(MOTOR_USB_PRESET_ACK,39,40)[12] && actuator_calls==motors_before);
+    const FiveTrajectory_Program optimized={.kind=FIVE_TRAJECTORY_CSV_RESET,.cycles=1};
+    memset(payload,0,sizeof payload);set32(payload,test_tick);payload[5]=2; /* u16 512 */
+    FiveTrajectory_EncodeProgram(payload+6,&optimized);
+    motion_frame(MOTOR_USB_TRAJ_WIDE_PROGRAM,40,payload,50,false,false);
+    (void)MotorUSB_Run();assert(!MotorUSB_Run());
+    reply=motion_response(MOTOR_USB_TRAJ_ACK,40,24);
+    assert(!reply[12] && reply[14]==0 && ((reply[15]>>4)&3U)==2 && trajectory.expected==512);
+    for (unsigned k=0;k<512;++k) {
+        memset(payload,0,sizeof payload);set32(payload,test_tick);set32(payload+4,40);
+        payload[8]=(uint8_t)k;payload[9]=(uint8_t)(k>>8);set32(payload+10,2+20*k);
+        motion_frame(MOTOR_USB_TRAJ_WIDE_POINT,41+k,payload,74,false,false);
+        (void)MotorUSB_Run();assert(!MotorUSB_Run());
+        reply=motion_response(MOTOR_USB_TRAJ_ACK,41+k,24);
+        assert(!reply[12] && (reply[13]|((unsigned)(reply[15]>>2)&3U)<<8)==k+1);
+    }
+    motion_frame(MOTOR_USB_MOTION_QUERY,1002,NULL,0,false,false);assert(!MotorUSB_Run());
+    reply=motion_response(MOTOR_USB_MOTION_STATE,1002,244);
+    assert(!reply[12] && reply[21]==2 && !reply[19] && ((reply[18]>>2)&3U)==2);
+    assert(actuator_calls==motors_before && trajectory_starts==2);
+    FiveControl_TrajectoryDiscard();
+    memset(payload,0,sizeof payload);set32(payload,test_tick);payload[5]=2;
+    FiveTrajectory_EncodeProgram(payload+6,&optimized);
+    motion_frame(MOTOR_USB_PRESET_WIDE_PROGRAM,553,payload,50,false,false);
+    (void)MotorUSB_Run();assert(!MotorUSB_Run());
+    reply=motion_response(MOTOR_USB_PRESET_ACK,553,40);
+    assert(!reply[12] && preset.expected==512);
+    for (unsigned k=0;k<512;++k) {
+        memset(payload,0,sizeof payload);set32(payload,test_tick);set32(payload+4,553);
+        payload[8]=(uint8_t)k;payload[9]=(uint8_t)(k>>8);set32(payload+10,2+20*k);
+        motion_frame(MOTOR_USB_PRESET_WIDE_POINT,554+k,payload,74,false,false);
+        (void)MotorUSB_Run();assert(!MotorUSB_Run());
+        reply=motion_response(MOTOR_USB_PRESET_ACK,554+k,40);
+        assert(!reply[12] && (reply[13]|((u32(reply+16)>>8)&3U)<<8)==k+1);
+    }
+    assert(preset.staged_count==512 && actuator_calls==motors_before && trajectory_starts==2);
     puts("USB observer and motion bundle: split/CRC/binding/expiry/ownership/DTR PASS");
     return 0;
 }

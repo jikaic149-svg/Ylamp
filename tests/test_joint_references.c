@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 FDCAN_HandleTypeDef hfdcan1, hfdcan2;
 
@@ -33,6 +34,21 @@ int main(void)
         assert(fabsf((upper - lower) -
             (r->observed_upper_rad - r->observed_lower_rad)) < 1e-6f);
         assert(JointCoordinates_Angle(r->observed_upper_rad + 1.0f, r->zero_rad) > upper);
+        const float references[] = {
+            r->observed_lower_rad, r->zero_rad, r->observed_upper_rad,
+            r->zero_rad-JOINT_TURN_RAD, r->zero_rad+JOINT_TURN_RAD
+        };
+        for (unsigned k=0; k<sizeof references/sizeof references[0]; ++k) {
+            const double before=(references[k]-r->zero_rad)/0.01745329251994329577;
+            const double after=JointCoordinates_SoftwareDegrees(references[k],r->zero_rad);
+            assert(memcmp(&before,&after,sizeof before)==0);
+            const double offsets[]={0.,37.131618232078196,-103.83238843386283,55.5};
+            for (unsigned j=0;j<sizeof offsets/sizeof offsets[0];++j) {
+                const float old_model=(float)((before+offsets[j])*0.01745329251994329577);
+                const float model=JointCoordinates_ModelRadians(after,offsets[j]);
+                assert(memcmp(&old_model,&model,sizeof model)==0);
+            }
+        }
         if (i != 0U && i != 3U) {
             for (int turn = -2; turn <= 2; ++turn) {
                 const float raw = r->zero_rad + turn * JOINT_TURN_RAD;
@@ -53,6 +69,8 @@ int main(void)
     assert(isnan(JointCoordinates_Angle(NAN, 0.0f)));
     assert(isnan(JointCoordinates_Angle(0.0f, INFINITY)));
     assert(isnan(JointCoordinates_Angle(INFINITY, 0.0f)));
+    assert(isnan(JointCoordinates_SoftwareDegrees(NAN,0.0f)));
+    assert(isnan(JointCoordinates_ModelRadians(NAN,0.0)));
     const MotorJointReference_Config_t *j4 = &g_joint_reference_config[3];
     assert(fabsf(j4->observed_lower_rad-radians(-180.f))<1e-6f);
     assert(fabsf(j4->observed_upper_rad-radians(350.f))<1e-6f);

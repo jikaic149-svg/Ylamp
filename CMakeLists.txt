@@ -64,6 +64,8 @@ if(BSP_HOST_TEST)
     add_test(NAME bsp_behavior COMMAND bsp_tests)
     foreach(suite can-startup can-start-failure can-motor-config can-five-axis five-mit five-control five-key five-drag five-impedance-test five-trajectory lookaround five-motion-admission five-smooth-control five-cold five-cold-silent
                   five-j3-read five-j3-read-timeout five-j3-read-cancel five-j3-read-tx
+                  five-j3-recover five-j3-recover-neutral five-j3-recover-timeout
+                  five-j3-recover-cancel five-j3-recover-release five-j3-recover-tx five-j3-recover-submit-tx
                   can-diagnostics can-recovery key-boot dm-motor dm-motor-full)
         add_test(NAME ${suite} COMMAND bsp_tests ${suite})
     endforeach()

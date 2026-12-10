@@ -38,6 +38,27 @@ API void ys_info(double *out)
     }
 }
 
+/* Offline residual-control trials must encode the COMBINED torque, not add a
+ * floating-point bias after the baseline has already been wire-quantized. */
+API int ys_encode_torque(const double *requested, double *wire)
+{
+    if (!requested || !wire) { return 0; }
+    double checked[5];
+    for (unsigned i=0; i<5; ++i) {
+        if (!isfinite(requested[i]) ||
+            fabs(requested[i])>g_five_mit_tracking[i].max_nm) { return 0; }
+        const DM_Motor_MIT_Command_t command={.torque_ff_nm=(float)requested[i]};
+        BSP_CAN_Frame_t frame;
+        if (DM_Motor_EncodeMIT(&g_motor_can_config[i],&command,&frame)!=BSP_CAN_OK) {
+            return 0;
+        }
+        const unsigned code=((unsigned)(frame.data[6]&15)<<8)|frame.data[7];
+        checked[i]=((float)code/4095.f*2.f-1.f)*g_motor_can_config[i].tmax;
+    }
+    for (unsigned i=0; i<5; ++i) { wire[i]=checked[i]; }
+    return 1;
+}
+
 /* Nearest measurement codes are an explicit assumption about the drive's
  * internal conversion. Command encoding below is the actual production C. */
 static float measurement(double value, float maximum, unsigned count)
@@ -82,7 +103,7 @@ API int ys_control(const double *q, const double *v, const double *qr_deg,
         DM_Motor_MIT_Command_t command=batch.motor[i];
         if (command.kp!=0 || command.kd!=0) { return 0; }
         float added=0;
-        if (!FiveMIT_SpeedFrictionTorque(i,r.velocity_rad_s[i],nominal[i],bend[i],&added)) {
+        if (!FiveMIT_ActiveFrictionTorque(i,r.velocity_rad_s[i],nominal[i],bend[i],&added)) {
             return 0;
         }
         /* Candidate ALREADY contains ONE F. Disable only for the legacy causal

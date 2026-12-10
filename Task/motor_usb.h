@@ -9,6 +9,12 @@ extern "C" {
 #define MOTOR_COLD_SUPPORTED 0x434F4C44UL /* Explicit declaration, not a status query. */
 #define MOTOR_J3_READ_VERSION 0x594C4A01UL
 #define MOTOR_J3_READ_SUPPORTED 0x4A335244UL /* Explicit supported legacy acquisition. */
+/* op16 scope0/field245/value0 capability; scope3/field43/value J3RS requests
+ * one motor-owner legacy acquisition -> actual G submission -> original ACK.
+ * The reply accepts the request, not completion; verify fresh/enabled/submitted
+ * 31, fault0, valid G and idle phase. No power cycle/retry/autoplay. */
+#define MOTOR_J3_RECOVERY_VERSION 0x594C4A02UL
+#define MOTOR_J3_RECOVERY_REQUEST 0x4A335253UL
 /* op16 scope0/field252/value0 queries finite velocity-trial support.
  * field12/scope1..5 stages signed float rad/s for that joint; field14/scope0
  * stages ramp_ms; field13/scope0=total_ms commits once. Start/held pose is
@@ -58,8 +64,8 @@ extern "C" {
  * (u32 relative_ms, 5*f32 software deg, 5*f32 rad/s, 5*f32 rad/s^2).
  * START: u32 plan_id, u32 checksum. Plan ID is the accepted BEGIN write ID.
  * See README for replies. QUERY never mutates or refreshes a write. */
-#define MOTOR_MOTION_BUNDLE_VERSION 0x594C4203UL
-#define MOTOR_LOOKAROUND_VERSION 0x594C5002UL
+#define MOTOR_MOTION_BUNDLE_VERSION 0x594C4204UL
+#define MOTOR_LOOKAROUND_VERSION 0x594C5003UL
 enum {
     MOTOR_USB_TRAJ_BEGIN=0x18, MOTOR_USB_TRAJ_POINT=0x19,
     MOTOR_USB_TRAJ_START=0x1A, MOTOR_USB_MOTION_QUERY=0x1B,
@@ -78,7 +84,8 @@ enum {
     MOTOR_USB_PRESET_SAVE=0x1E, MOTOR_USB_PRESET_QUERY=0x1F,
     MOTOR_USB_PRESET_ACK=0x9C, MOTOR_USB_PRESET_STATE=0x9F,
     MOTOR_USB_PRESET_STATE_LEN=40,
-    /* Read-only 8KiB preset partition backup: session+query_id+u32 offset.
+    /* Read-only preset backup: session+query_id+u32 offset. v5003 selects
+     * 128KiB new partition; offset bit31 selects read-only legacy 8KiB.
      * Reply prefix, rc/u8 length/2 reserved, u32 offset, <=224 bytes padded
      * to 224. No addressing outside the dedicated partition. */
     MOTOR_USB_PRESET_READ=0x20, MOTOR_USB_PRESET_DATA=0xA0,
@@ -88,7 +95,12 @@ enum {
      * use the existing POINT/START and ACK types, sequence and no-replay rules.
      * FNV binds nonzero program bytes BEFORE all canonical point bytes. */
     MOTOR_USB_TRAJ_PROGRAM=0x21, MOTOR_USB_PRESET_PROGRAM=0x22,
-    MOTOR_USB_PROGRAM_LEN=61
+    MOTOR_USB_PROGRAM_LEN=61,
+    /* 512-point CSV: count/index are u16, canonical point remains 64B.
+     * Prefix/session/IDs/START/SAVE unchanged; old requests stay compatible. */
+    MOTOR_USB_TRAJ_WIDE_PROGRAM=0x23, MOTOR_USB_TRAJ_WIDE_POINT=0x24,
+    MOTOR_USB_PRESET_WIDE_PROGRAM=0x25, MOTOR_USB_PRESET_WIDE_POINT=0x26,
+    MOTOR_USB_WIDE_PROGRAM_LEN=62, MOTOR_USB_WIDE_POINT_LEN=86
 };
 /* Read-only op16/value0: scope0/field250=capability; scope0 fields16 flags,
  * 17 committed sequence,18 errors,19 boot-local successful writes,

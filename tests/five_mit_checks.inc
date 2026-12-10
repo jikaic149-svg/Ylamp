@@ -330,12 +330,16 @@ static void test_five_mit(void)
     for (unsigned i=0;i<5;++i) {
         const DM_Motor_MIT_Command_t *cmd=&controlled.motor[i];
         float friction;
-        assert(FiveMIT_SpeedFrictionTorque(i,cmd->velocity_rad_s,
+        assert(FiveMIT_ActiveFrictionTorque(i,cmd->velocity_rad_s,
             nominal_g[i],bending[i],&friction));
-        float expected=open_loop.motor[i].torque_ff_nm+support_g[i]-nominal_g[i]+
-            g_five_mit_tracking[i].kp*(cmd->position_rad-x.raw_rad[i])+
-            g_five_mit_tracking[i].kd*cmd->velocity_rad_s+friction;
-        assert(cmd->kp==0 && cmd->kd==0 && fabsf(cmd->torque_ff_nm-expected)<1e-6f);
+        float expected=open_loop.motor[i].torque_ff_nm+support_g[i]-nominal_g[i]+friction;
+        assert(cmd->kp==g_five_mit_tracking[i].kp && cmd->kd==g_five_mit_tracking[i].kd);
+        assert(fabsf(cmd->torque_ff_nm-expected)<1e-6f); /* No duplicate MCU PD. */
+        const BSP_CAN_Frame_t *frame=&controlled.frame[i];
+        assert(((frame->data[3]&15U)<<8 | frame->data[4])==
+            (unsigned)(cmd->kp/500.f*4095.f));
+        assert(((unsigned)frame->data[5]<<4 | frame->data[6]>>4)==
+            (unsigned)(cmd->kd/5.f*4095.f));
         assert(g_five_mit_tracking[i].max_nm>=g_five_mit_hw[i].model_max_nm &&
                g_five_mit_tracking[i].max_nm<g_motor_can_config[i].tmax);
     }
@@ -469,18 +473,14 @@ static void test_five_mit(void)
     assert(!FiveMIT_PrepareCruise(&p,cruise_from,cruise_to,5,1));
     cruise_to[0]=cruise_from[0];
     assert(FiveMIT_Prepare(&p,cruise_from,cruise_to,5) && p.cruise_ramp_s==0);
-    /* A speed tune must not retune the other four axes or ordinary moves.
-     * Verify both directions, including continuation of the same endpoint
-     * hold gains; formal G/effort rejection and raw feedback stay unchanged. */
-    const FiveMIT_SpeedPI expected_speed[5]={
-        {1.5f,20},{2.25f,15},{.75f,5},{.6f,3},{.5f,10}
-    };
+    /* All active paths use the SAME native tracking gains, including the
+     * moving cruise axis, companions and endpoint hold. No separate PI. */
     const FiveMIT_SpeedFriction expected_friction[5]={
-        {-.3529545390540462f,-.1094118938571156f,.256320566976014f,.016621367861598263f},
-        {-.6264370238064128f,-.16367067413011038f,.3254983958136558f,.07914225028485657f},
-        {-2.067608595539022f,0,0,0},
-        {-2.0190656854614013f,-.08758386997159276f,0,0},
-        {-2.006567438632663f,0,0,0}
+        {-.3400388000082471f,-.1094118938571156f,.256320566976014f,.016621367861598263f},
+        {-.6873447735327538f,-.16367067413011038f,.3254983958136558f,.07914225028485657f},
+        {-1.9990317702282998f,0,0,0},
+        {-1.905381462533384f,-.08758386997159276f,0,0},
+        {-2.0272475235850105f,0,0,0}
     };
     /* These are amplitude knots, never motion-speed admission gates. */
     assert(g_five_speed_friction_range_rad_s[0]==.08f);
@@ -495,9 +495,43 @@ static void test_five_mit(void)
     assert(!FiveMIT_SpeedFrictionTorque(1,.08f,1e30f,0,&untouched_friction));
     assert(!FiveMIT_SpeedFrictionTorque(0,.08f,0,0,NULL));
     assert(untouched_friction==123);
+    assert(g_five_j1_active_friction_smooth_rad_s==.01f);
+    assert(!FiveMIT_ActiveFrictionTorque(5,.02f,0,0,&untouched_friction));
+    assert(!FiveMIT_ActiveFrictionTorque(0,NAN,0,0,&untouched_friction));
+    assert(!FiveMIT_ActiveFrictionTorque(0,.02f,0,0,NULL));
+    assert(untouched_friction==123);
     for (unsigned axis=0;axis<5;++axis) {
-        assert(g_five_speed_pi[axis].kp==expected_speed[axis].kp);
-        assert(g_five_speed_pi[axis].ki==expected_speed[axis].ki);
+        const float speeds[]={0,.001f,.02f,.08f,.16f,.8f};
+        for (unsigned n=0;n<sizeof speeds/sizeof speeds[0];++n) {
+            float active,negative,drag;
+            assert(FiveMIT_ActiveFrictionTorque(axis,speeds[n],1,.2f,&active));
+            assert(FiveMIT_ActiveFrictionTorque(axis,-speeds[n],1,.2f,&negative));
+            assert(FiveMIT_SpeedFrictionTorque(axis,speeds[n],1,.2f,&drag));
+            assert(fabsf(active+negative)<1e-7f);
+            if (!n) { assert(active==0 && drag==0); }
+            else if (axis!=0) { assert(active==drag); }
+            else {
+                /* Only J1's previously approved smoothing differs by mode.
+                 * Normalized amplitudes are identical at EVERY speed. */
+                assert(fabsf(active*tanhf(speeds[n]/.02f)-
+                             drag*tanhf(speeds[n]/.01f))<3e-7f);
+            }
+        }
+    }
+    const float anchor_q[5]={.9780952169918175f,.6802101378412897f,-1.586403062922149f,
+                            2.2612885811961925f,.2676031868118879f};
+    const float anchor_amplitude[5]={.7117427066039735f,.4942644651382661f,
+                                    .13546638234379138f,.1487658831863482f,.13169751703693341f};
+    float anchor_g[5],anchor_bending[5];
+    assert(FiveDynamics_GravityLoad(anchor_q,anchor_g,anchor_bending));
+    for (unsigned i=0;i<5;++i) {
+        float shared,active;
+        assert(FiveMIT_SpeedFrictionTorque(i,.08f,anchor_g[i],anchor_bending[i],&shared));
+        assert(FiveMIT_ActiveFrictionTorque(i,.08f,anchor_g[i],anchor_bending[i],&active));
+        assert(fabsf(shared/tanhf(4.f)-anchor_amplitude[i])<4e-6f);
+        assert(fabsf(active/tanhf(i==0 ? 8.f:4.f)-anchor_amplitude[i])<4e-6f);
+    }
+    for (unsigned axis=0;axis<5;++axis) {
         assert(g_five_speed_friction[axis].log_amplitude_nm==expected_friction[axis].log_amplitude_nm);
         assert(g_five_speed_friction[axis].speed_exponent==expected_friction[axis].speed_exponent);
         assert(g_five_speed_friction[axis].hinge_016==expected_friction[axis].hinge_016);
@@ -559,30 +593,34 @@ static void test_five_mit(void)
                 assert(FiveMIT_Sample(&p,check_times[k],&measured,g_five_mit_hw,&open));
                 assert(FiveMIT_SampleFeedback(&p,check_times[k],&measured,local_g,&closed));
                 for (unsigned i=0;i<5;++i) {
-                    const float position_gain=i==axis ? g_five_speed_pi[i].ki : g_five_mit_tracking[i].kp;
-                    const float velocity_gain=i==axis ? g_five_speed_pi[i].kp : g_five_mit_tracking[i].kd;
+                    const float position_gain=g_five_mit_tracking[i].kp;
+                    const float velocity_gain=g_five_mit_tracking[i].kd;
                     const float feedback=position_gain*(open.motor[i].position_rad-measured.raw_rad[i])+
                         velocity_gain*(open.motor[i].velocity_rad_s-measured.velocity_rad_s[i]);
                     float friction=0;
                     if (i==axis) {
-                        assert(FiveMIT_SpeedFrictionTorque(i,open.motor[i].velocity_rad_s,
+                        assert(FiveMIT_ActiveFrictionTorque(i,open.motor[i].velocity_rad_s,
                             local_nominal[i],local_bending[i],&friction));
                     }
-                    const float expected=open.motor[i].torque_ff_nm+local_g[i]-local_nominal[i]+
-                        (k ? feedback : 0)+friction; /* Original zero-PD entry. */
+                    const float expected=open.motor[i].torque_ff_nm+local_g[i]-local_nominal[i]+friction;
                     if (k==0 || k==4 || i!=axis) { assert(friction==0); }
                     else { assert(sign*friction>0); }
                     assert(fabsf(closed.motor[i].torque_ff_nm-expected)<2e-6f);
-                    assert(closed.motor[i].kp==0 && closed.motor[i].kd==0);
-                    assert(fabsf(closed.motor[i].torque_ff_nm)<=g_five_mit_tracking[i].max_nm);
+                    assert(closed.motor[i].kp==(k ? position_gain : 0) &&
+                           closed.motor[i].kd==(k ? velocity_gain : 0));
+                    assert(fabsf(closed.motor[i].torque_ff_nm+(k ? feedback : 0))<=
+                           g_five_mit_tracking[i].max_nm);
                 }
                 if (k==3) {
                     /* The overlay is part of the original total budget, not
                      * added after validation or silently clipped. */
                     FiveMIT_Output preserved=closed;
                     float stressed_g[5];memcpy(stressed_g,local_g,sizeof stressed_g);
-                    stressed_g[axis]+=sign*(g_five_mit_tracking[axis].max_nm+.01f)-
-                        closed.motor[axis].torque_ff_nm;
+                    const DM_Motor_MIT_Command_t *cmd=&closed.motor[axis];
+                    const float total=cmd->torque_ff_nm+
+                        cmd->kp*(cmd->position_rad-measured.raw_rad[axis])+
+                        cmd->kd*(cmd->velocity_rad_s-measured.velocity_rad_s[axis]);
+                    stressed_g[axis]+=sign*(g_five_mit_tracking[axis].max_nm+.01f)-total;
                     assert(!FiveMIT_SampleFeedback(&p,check_times[k],&measured,stressed_g,&closed));
                     assert(!memcmp(&preserved,&closed,sizeof closed));
                 }
@@ -622,8 +660,8 @@ static void assert_gravity_frames(const FiveControl_Status *s,unsigned mask)
 static void test_smooth_control(void)
 {
     assert(FIVE_PERIOD_MS==2U);
-    const float active_kp[5]={30,30,5,6,10};
-    const float active_kd[5]={1,1.5f,.5f,.3f,.5f};
+    const float active_kp[5]={30,30,8,6,10};
+    const float active_kd[5]={4,4.5f,.5f,.5f,.5f};
     const float doubled_active_caps[5]={4,10,3.6f,1.6f,.8f};
     const float relaxed_support_caps[5]={.6f,4.5f,2.7f,1.2f,.6f};
     for (unsigned i=0;i<5;++i) {
@@ -660,7 +698,7 @@ static void test_smooth_control(void)
         x.software_deg[i]=from[i];x.raw_rad[i]=s->feedback[i].position_rad;
         q[i]=(float)((from[i]+g_five_mit_hw[i].cad_offset_deg)*.01745329251994329577);
     }
-    to[1]+=.2;
+    to[1]+=2;
     FiveMIT_Plan plan;assert(FiveMIT_Prepare(&plan,from,to,1));
     assert(FiveDynamics_Inverse(q,zero,zero,nominal));
     assert(FiveDynamics_GravityLoad(q,nominal,bending));
@@ -678,13 +716,13 @@ static void test_smooth_control(void)
         assert(FiveMIT_SampleFeedback(&plan,times[k],&x,g,&active));
         for (unsigned i=0;i<5;++i) {
             const DM_Motor_MIT_Command_t *cmd=&active.motor[i];
-            const float pd=g_five_mit_tracking[i].kp*(cmd->position_rad-x.raw_rad[i])+
-                g_five_mit_tracking[i].kd*(cmd->velocity_rad_s-x.velocity_rad_s[i]);
             float friction;
-            assert(FiveMIT_SpeedFrictionTorque(i,cmd->velocity_rad_s,
+            assert(FiveMIT_ActiveFrictionTorque(i,cmd->velocity_rad_s,
                 nominal[i],bending[i],&friction));
-            const float expected=bare.motor[i].torque_ff_nm+g[i]-nominal[i]+blends[k]*pd+friction;
-            assert(fabsf(cmd->torque_ff_nm-expected)<2e-6f && cmd->kp==0 && cmd->kd==0);
+            const float expected=bare.motor[i].torque_ff_nm+g[i]-nominal[i]+friction;
+            assert(fabsf(cmd->torque_ff_nm-expected)<2e-6f);
+            assert(fabsf(cmd->kp-blends[k]*g_five_mit_tracking[i].kp)<1e-5f &&
+                   fabsf(cmd->kd-blends[k]*g_five_mit_tracking[i].kd)<2e-6f);
             assert(cmd->position_rad==bare.motor[i].position_rad &&
                    cmd->velocity_rad_s==bare.motor[i].velocity_rad_s);
         }
@@ -706,7 +744,12 @@ static void test_smooth_control(void)
     assert(FiveControl_Speed(0,.08f,5000,1000)==BSP_CAN_INVALID_ARG);
     assert(FiveControl_Speed(6,.08f,5000,1000)==BSP_CAN_INVALID_ARG);
     assert(FiveControl_Speed(1,NAN,5000,1000)==BSP_CAN_INVALID_ARG);
-    assert(FiveControl_Speed(1,0,5000,1000)==BSP_CAN_INVALID_ARG);
+    const unsigned before_rejection=can_tx_calls;
+    assert(FiveControl_Speed(3,.059999f,5000,1000)==BSP_CAN_INVALID_ARG);
+    assert(FiveControl_Speed(3,-.059999f,5000,1000)==BSP_CAN_INVALID_ARG);
+    assert(FiveControl_Speed(3,0,5000,1000)==BSP_CAN_OK);
+    assert(FiveControl_Move(to,2000)==BSP_CAN_INVALID_ARG); /* Peak ~.0327. */
+    assert(can_tx_calls==before_rejection && s->phase==FIVE_IDLE && !s->fault);
     assert(FiveControl_Speed(1,.08f,5000,0)==BSP_CAN_INVALID_ARG);
     assert(FiveControl_Speed(1,.08f,5000,2500)==BSP_CAN_INVALID_ARG);
     assert(FiveControl_Speed(1,.08f,5000,UINT32_MAX)==BSP_CAN_INVALID_ARG);
@@ -718,7 +761,7 @@ static void test_smooth_control(void)
                 plant_sample_at_speed(i,1,workspace_center_raw(i),code);
             }
             FiveControl_Tick(test_tick+=2);
-            assert(FiveControl_Speed(axis+1,sign*.08f,5000,1000)==BSP_CAN_OK);
+            assert(FiveControl_Speed(axis+1,sign*(axis==2 ? .06f : .08f),5000,1000)==BSP_CAN_OK);
             FiveControl_Tick(test_tick+=2);
             assert(s->phase==FIVE_MOTION && !s->fault && s->submitted==31);
             assert(FiveControl_Speed(axis+1,.08f,5000,1000)==BSP_CAN_NOT_READY);
@@ -737,6 +780,8 @@ static void test_smooth_control(void)
 }
 static void test_j3_read(const char *variant)
 {
+    const bool recover=!strncmp(variant,"recover-",8);
+    const char *mode=recover ? variant+8 : variant;
     DM_Motor_t *motors[5]; five_setup(motors);
     assert(FiveControl_Init(motors,test_tick));
     assert(FiveControl_ReadLegacyJ3()==BSP_CAN_NOT_READY);
@@ -752,39 +797,65 @@ static void test_j3_read(const char *variant)
     for (unsigned i=1;i<=5;++i) { assert(!motor_enable_calls[i]); }
     assert(FiveControl_ColdStart()==BSP_CAN_NOT_READY); /* Original gates unchanged. */
     test_ipsr=1; assert(FiveControl_ReadLegacyJ3()==BSP_CAN_NOT_READY); test_ipsr=0;
-    assert(FiveControl_ReadLegacyJ3()==BSP_CAN_OK);
+    assert((recover ? FiveControl_RecoverLegacyJ3() : FiveControl_ReadLegacyJ3())==BSP_CAN_OK);
     assert(FiveControl_ReadLegacyJ3()==BSP_CAN_NOT_READY);
+    assert(FiveControl_RecoverLegacyJ3()==BSP_CAN_NOT_READY);
     const DM_Motor_MIT_Command_t neutral={0};
     BSP_CAN_Frame_t expected;
     assert(DM_Motor_EncodeMIT(&g_motor_can_config[2],&neutral,&expected)==BSP_CAN_OK);
     assert(motor_mit_calls[3]==1 && !memcmp(motor_last_mit[3],expected.data,8));
-    if (!strcmp(variant,"cancel")) { FiveControl_Idle(); }
-    if (!strcmp(variant,"tx")) { can_tx_result=HAL_ERROR; }
+    if (!strcmp(mode,"cancel")) { FiveControl_Idle(); }
+    if (!strcmp(mode,"release")) { FiveControl_Release(); }
+    if (!strcmp(mode,"tx")) { can_tx_result=HAL_ERROR; }
     for (unsigned elapsed=5;elapsed<=FIVE_ENABLE_TIMEOUT_MS+25;elapsed+=5) {
         for (unsigned i=0;i<5;++i) { if (i!=2) { plant_sample(i,1); } }
-        if (!strcmp(variant,"ok") && elapsed>=30) { plant_sample(2,1); }
+        const bool replied=(!strcmp(mode,"ok") && elapsed>=30) ||
+            (!strcmp(mode,"neutral") && elapsed>=5) ||
+            (!strcmp(mode,"submit-tx") && elapsed>=30);
+        if (replied) { plant_sample(2,1); }
+        if (!strcmp(mode,"submit-tx") && replied) { can_io[1].free_slots=0; }
         FiveControl_Tick(test_tick+=5);
-        if (!strcmp(variant,"ok") && elapsed>=30) {
+        if (replied && strcmp(mode,"submit-tx")) {
             assert(s->fresh==31 && s->enabled==31 && s->submitted==31 &&
-                   s->gravity_valid && s->fault==FIVE_BAD_FEEDBACK);
-            assert_gravity_frames(s,31);
-        } else if (!strcmp(variant,"timeout") && elapsed>=20) {
+                   s->gravity_valid && s->fault==(recover ? 0U : FIVE_BAD_FEEDBACK));
+            if (!recover || s->phase==FIVE_IDLE) { assert_gravity_frames(s,31); }
+        } else if (!strcmp(mode,"timeout") && elapsed>=20) {
             assert(!memcmp(motor_last_mit[3],expected.data,8));
         }
     }
     assert(!motor_query_calls[3] && !motor_disable_calls[3]);
-    assert(motor_enable_calls[3]==(!strcmp(variant,"ok") || !strcmp(variant,"timeout") ? 1U : 0U));
+    assert(motor_enable_calls[3]==(!strcmp(mode,"ok") || !strcmp(mode,"timeout") ||
+                                 !strcmp(mode,"submit-tx") ? 1U : 0U));
     for (unsigned i=1;i<=5;++i) {
         if (i!=3) { assert(!motor_enable_calls[i] && !motor_disable_calls[i]); }
     }
     assert(FiveControl_ReadLegacyJ3()==BSP_CAN_NOT_READY); /* No auto/manual replay this boot. */
-    if (!strcmp(variant,"ok")) {
-        assert(FiveControl_Acknowledge()==BSP_CAN_OK); /* Separate explicit action only. */
+    assert(FiveControl_RecoverLegacyJ3()==BSP_CAN_NOT_READY);
+    if (!strcmp(mode,"ok") || !strcmp(mode,"neutral")) {
+        if (!recover) { assert(FiveControl_Acknowledge()==BSP_CAN_OK); }
         FiveControl_Tick(test_tick+=5);
         assert(s->phase==FIVE_DRAG && !s->fault && s->submitted==31);
+    } else if (!strcmp(mode,"submit-tx")) {
+        assert(s->gravity_valid && s->submitted==28 &&
+               (s->fault & FIVE_TX) && (s->fault & FIVE_BAD_FEEDBACK));
     } else {
         assert(!s->gravity_valid && !s->feedback[2].received_count && !s->submitted);
-        if (!strcmp(variant,"tx")) { assert(s->fault & FIVE_TX); }
+        if (!strcmp(mode,"tx")) { assert(s->fault & FIVE_TX); }
+    }
+    if (recover && strcmp(mode,"ok") && strcmp(mode,"neutral")) {
+        /* Late feedback/FIFO recovery must not revive a failed or cancelled
+         * transaction, clear its fault or re-enable any motor. */
+        const unsigned saved_fault=s->fault, enables=motor_enable_calls[3];
+        can_tx_result=HAL_OK; can_io[1].free_slots=8;
+        for (unsigned k=0;k<8;++k) {
+            for (unsigned i=0;i<5;++i) { plant_sample(i,1); }
+            FiveControl_Tick(test_tick+=5);
+            assert(s->phase==FIVE_DEGRADED && s->fault==saved_fault &&
+                   s->gravity_valid && s->submitted==31);
+            assert_gravity_frames(s,31);
+            assert(motor_enable_calls[3]==enables);
+        }
+        assert(FiveControl_RecoverLegacyJ3()==BSP_CAN_NOT_READY);
     }
     printf("PASS: explicit legacy J3 read %s, zero preload, one FC, no 0xCC/other-axis enable/reset/clear/retry\n",variant);
 }
@@ -895,7 +966,7 @@ static void test_motion_admission(void)
     /* The retained zero and the measured +179-degree raw branch are both
      * inside the new travel. Neither needs a turn shift or a small-angle gate. */
     assert(s->phase==FIVE_IDLE && !s->fault && s->submitted==31);
-    assert(FiveControl_Move(target,4000)==BSP_CAN_OK);
+    assert(FiveControl_Move(target,4000)==BSP_CAN_INVALID_ARG); /* Slow component. */
     FiveControl_Idle();
     for (unsigned i=0;i<5;++i) { plant_sample(i,1); }
     plant_sample_at(3,1,179.1285411727544f*.01745329252f);
@@ -922,7 +993,7 @@ static void test_motion_admission(void)
             for (unsigned i=0;i<5;++i) {
                 target[i]=(s->reference_rad[i]-g_joint_reference_config[i].zero_rad)/.01745329251994329577;
             }
-            target[1]+=.5;
+            target[1]+=4;
             assert(FiveControl_Move(target,2000)==BSP_CAN_OK);
             FiveControl_Tick(test_tick+=5);
             assert(s->phase==FIVE_MOTION && !s->fault && s->submitted==31);
@@ -948,8 +1019,8 @@ static void test_motion_admission(void)
     for (unsigned i=0;i<5;++i) {
         target[i]=(s->reference_rad[i]-g_joint_reference_config[i].zero_rad)/.01745329251994329577;
     }
-    target[4]=-10;
-    assert(FiveControl_Move(target,8000)==BSP_CAN_OK);
+    target[4]+=10;
+    assert(FiveControl_Move(target,4000)==BSP_CAN_OK);
     FiveControl_Tick(test_tick+=5);
     assert(s->phase==FIVE_MOTION && !s->fault && s->submitted==31);
     FiveControl_Idle();
@@ -959,7 +1030,7 @@ static void test_motion_admission(void)
     for (unsigned i=0;i<5;++i) {
         target[i]=(s->reference_rad[i]-g_joint_reference_config[i].zero_rad)/.01745329251994329577;
     }
-    target[4]+=2;assert(FiveControl_Move(target,2000)==BSP_CAN_OK);
+    target[4]+=4;assert(FiveControl_Move(target,2000)==BSP_CAN_OK);
     for (unsigned elapsed=5;elapsed<=4000;elapsed+=5) {
         for (unsigned i=0;i<5;++i) { plant_sample(i,1); }
         plant_sample_at(3,1,179.1285411727544f*.01745329252f);
@@ -1132,6 +1203,11 @@ static int five_wire_stream(void)
             unsigned axis;float v,g,b,torque;
             if (scanf("%u%f%f%f",&axis,&v,&g,&b)!=4) {return 2;}
             if (FiveMIT_SpeedFrictionTorque(axis,v,g,b,&torque)) {printf("%.9g\n",torque);}
+            else {puts("REJECT");}
+        } else if (cmd=='A') {
+            unsigned axis;float v,g,b,torque;
+            if (scanf("%u%f%f%f",&axis,&v,&g,&b)!=4) {return 2;}
+            if (FiveMIT_ActiveFrictionTorque(axis,v,g,b,&torque)) {printf("%.9g\n",torque);}
             else {puts("REJECT");}
         } else if (cmd=='S') {
             double t;FiveMIT_State x;unsigned sent;

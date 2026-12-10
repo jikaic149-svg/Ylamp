@@ -1,4 +1,4 @@
-"""Board02 five-axis USB operator/test client. No disable, reset or automatic enable."""
+"""Board02 five-axis USB client. Recovery only in an explicitly authorized post-flash call."""
 import argparse
 import json
 import math
@@ -21,7 +21,8 @@ DRAG_VERSION = 0x594c4402
 HISTORY_VERSION = 0x594c4801
 IMPEDANCE_TEST_VERSION = 0x594c5402
 TRAJECTORY_VERSION = 0x594c5302
-MOTION_BUNDLE_VERSION = 0x594c4203
+MOTION_BUNDLE_VERSION = 0x594c4204
+J3_RECOVERY_VERSION = 0x594c4a02
 INVALID_ARG = 1
 
 
@@ -36,26 +37,36 @@ class ReplyTimeout(TimeoutError):
 
 
 def decode_motion(reply):
+    if len(reply) not in (180, 244):
+        raise ValueError("Invalid bundled motion state length")
     rc, phase, fresh, enabled, submitted, limited, flags, count, expected = reply[12:21]
     if rc:
         raise RPCRejected("bundled motion", rc)
-    if (len(reply) not in (180,244) or phase >= len(PHASE) or flags not in (0, 1, 2) or
-            not count <= expected <= (len(reply)-116)//4 or reply[21] not in (0,1) or
-            (reply[21]==0 and reply[22]!=0) or reply[22]>32):
+    count |= ((flags >> 2) & 3) << 8
+    expected |= ((flags >> 4) & 3) << 8
+    if (phase >= len(PHASE) or flags & 0xc0 or flags & 3 not in (0, 1, 2) or
+            not count <= expected <= (512 if reply[21] == 2 else (len(reply)-116)//4) or
+            reply[21] not in (0,1,2) or
+            (reply[21]==0 and reply[22]!=0) or reply[22]>32 or
+            (reply[21]==2 and (reply[22]!=1 or reply[23]>5))):
         raise ValueError("Invalid bundled motion state")
     tick, fault, age, plan_id, start_id, checksum, start, duration = struct.unpack_from("<8I", reply, 24)
-    active = flags == 2
+    active = flags & 3 == 2
     state = dict(phase=PHASE[phase], fresh=fresh, enabled=enabled, submitted=submitted,
                  limited=limited, fault=fault, tick_ms=tick,
                  gravity_age_ms=None if age == 0xffffffff else age,
                  model_gravity_nm=None if age == 0xffffffff else list(struct.unpack_from("<5f", reply, 56)))
     path = dict(plan_id=plan_id, start_id=start_id, checksum=checksum,
                 planner_kind=reply[21], cycles=reply[22],
-                count=count, expected=expected, active=active, uploading=flags == 1,
+                stage=reply[23] if reply[21]==2 else 0,
+                timing_confirmed=reply[21]!=2 or reply[23]>=4,
+                count=count, expected=expected, active=active, uploading=flags & 3 == 1,
                 start_ms=start, duration_ms=duration,
                 origin_deg=list(struct.unpack_from("<5f", reply, 76)) if active else None,
                 origin_velocity_rad_s=list(struct.unpack_from("<5f", reply, 96)) if active else None,
-                knot_ms=list(struct.unpack_from(f"<{count}I", reply, 116)) if active else None)
+                knot_ms=list(struct.unpack_from(f"<{min(count, (len(reply)-116)//4)}I", reply, 116))
+                if active else None,
+                knot_ms_truncated=count > (len(reply)-116)//4)
     return state, path
 
 
@@ -69,6 +80,21 @@ def idle_output_confirmed(state):
             and not state["fault"] and not state["limited"] and state["gravity_age_ms"] is not None
             and 0 <= state["gravity_age_ms"] <= 100)
 
+def j3_recovery_confirmed(state):
+    """Control/G flags alone cannot replace a real five-axis feedback cohort."""
+    return (idle_output_confirmed(state) and
+            state["telemetry"]["joints"][2]["received_count"] > 0 and
+            all(j["fresh"] and j["state"] == 1 for j in state["telemetry"]["joints"]))
+
+def acknowledge_ready(state):
+    """Mirror the original ACK prerequisites; never acquire/enable a missing drive."""
+    return (state["fresh"] == state["enabled"] == state["submitted"] == 31
+            and not state["limited"] and state["gravity_age_ms"] is not None
+            and 0 <= state["gravity_age_ms"] <= 100
+            and all(j["fresh"] and j["state"] == 1
+                    and math.isfinite(j["velocity_rad_s"]) and abs(j["velocity_rad_s"]) <= .04
+                    for j in state["telemetry"]["joints"]))
+
 
 class Board:
     def __init__(self, port):
@@ -79,6 +105,7 @@ class Board:
         self.motion_bundle_version = MOTION_BUNDLE_VERSION
         self.latest = self.at = None
         self.on_feedback = self.last_counts = None
+        self._post_flash_attempted = False
 
     def pump(self):
         replies = []
@@ -130,7 +157,7 @@ class Board:
             if exc.rc != INVALID_ARG:
                 raise
         else:
-            if version not in (0x594c4201, 0x594c4202, MOTION_BUNDLE_VERSION):
+            if version not in (0x594c4201, 0x594c4202, 0x594c4203, MOTION_BUNDLE_VERSION):
                 raise ValueError("Unknown bundled motion capability")
             self.motion_bundle = True
             self.motion_bundle_version = version
@@ -196,6 +223,63 @@ class Board:
                     fault=fault, gravity_age_ms=None if g is None else age, limited=limited,
                     model_gravity_nm=g, telemetry=self.latest)
 
+    def recover_after_flash(self, *, authorized=False, note=None):
+        """One authorized motor-owner recovery request; no host-side ACK/enable.
+
+        Connect/status never call this. The deployment owner must bind this call
+        to its verified image and persist a one-attempt record before opening USB.
+        MCU ownership/gates/500 ms handshake remain unchanged; no cold/disable,
+        power cycle, motion, sequence repair or replay, even on an unknown outcome.
+        """
+        if not authorized or self._post_flash_attempted:
+            raise RuntimeError("Post-flash recovery not authorized or already attempted")
+        self._post_flash_attempted = True
+        if note is None:
+            note = lambda **_: None
+        state = self.status()
+        note(stage="recovery_before", state=state)
+        if j3_recovery_confirmed(state):
+            return dict(outcome="already_ready", recovery_requests=0, host_acknowledge_requests=0,
+                        final=state)
+        joints = state["telemetry"]["joints"]
+        if (state["phase"] not in ("WAIT", "DEGRADED") or
+                state["fresh"] != 27 or state["enabled"] != 27 or state["submitted"] or
+                state["limited"] or state["fault"] & ~1 or
+                state["gravity_age_ms"] is not None or joints[2]["received_count"] or
+                any(not j["fresh"] or j["state"] != 1 or
+                    not math.isfinite(j["velocity_rad_s"]) or abs(j["velocity_rad_s"]) > .04
+                    for i, j in enumerate(joints) if i != 2)):
+            raise RuntimeError("Not the original J3-only post-flash condition; no recovery sent")
+        if self.rpc(245) != J3_RECOVERY_VERSION:
+            raise ValueError("No matching motor-owner J3 recovery capability")
+
+        def observe(stage, complete):
+            # Same 0.7 s host I/O budget as exchange(); the MCU owns its existing
+            # 0.5 s acquisition timeout. These are reads, never command retries.
+            deadline = time.monotonic() + .7
+            while True:
+                current = self.status()
+                note(stage=stage, state=current)
+                if (current["fault"] & ~1 or current["limited"] or
+                        current["fresh"] & 27 != 27 or current["enabled"] & 27 != 27):
+                    raise RuntimeError("Post-flash condition lost; no ACK/retry")
+                if complete(current):
+                    return current
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Post-flash handover unconfirmed; no ACK/retry")
+                # Back-to-back control queries take the USB reply slot before
+                # its five telemetry frames can complete. Leave 20 ms of
+                # receive-only time; never substitute old counts for feedback.
+                until = min(deadline, time.monotonic() + .02)
+                while time.monotonic() < until:
+                    self.pump()
+
+        note(stage="recovery_request")  # Intent precedes I/O; acceptance is not completion.
+        self.rpc(43, scope=3, value=0x4a335253)
+        note(stage="recovery_request_accepted")
+        state = observe("recovery_observe", j3_recovery_confirmed)
+        return dict(outcome="recovered", recovery_requests=1, host_acknowledge_requests=0, final=state)
+
     def drag(self):
         """Select persistent manual idle; no enable, trajectory or automatic retry."""
         if self.rpc(251) != DRAG_VERSION:
@@ -212,10 +296,13 @@ class Board:
         """Stage all q/v/a knots, verify count/hash; never starts or retries."""
         from five_trajectory import (FIELDS, pack_point, normalize_points, trajectory_hash,
                                      normalize_program, pack_program)
-        from dm_serial import TRAJ_PROGRAM
+        from dm_serial import TRAJ_PROGRAM, TRAJ_WIDE_PROGRAM, TRAJ_WIDE_POINT
         points = normalize_points(points)  # Validate EVERYTHING before any I/O.
         program = normalize_program(program)
-        if program["kind"] and (not self.motion_bundle or self.motion_bundle_version != MOTION_BUNDLE_VERSION):
+        if program["kind"] != 2 and len(points) > 32:
+            raise ValueError("Legacy planner is limited to 32 points; no request sent")
+        required_version = MOTION_BUNDLE_VERSION if program["kind"]==2 else 0x594c4203
+        if program["kind"] and (not self.motion_bundle or self.motion_bundle_version < required_version):
             raise ValueError("Firmware lacks explicit common-progress bundle; no request sent")
         if self.motion_bundle:
             self._trajectory_plan = None
@@ -223,12 +310,14 @@ class Board:
             checksum = trajectory_hash(points, program)
             header = self.write_prefix()
             plan_id = self.ident
-            self.trajectory_ack(TRAJ_PROGRAM if program["kind"] else TRAJ_BEGIN, header,
-                bytes((len(points),))+(pack_program(program) if program["kind"] else b""),
+            wide = program["kind"] == 2
+            self.trajectory_ack(TRAJ_WIDE_PROGRAM if wide else TRAJ_PROGRAM if program["kind"] else TRAJ_BEGIN,
+                header, (struct.pack("<H",len(points)) if wide else bytes((len(points),)))+
+                (pack_program(program) if program["kind"] else b""),
                 plan_id, 0, len(points))
             for index, point in enumerate(points):
-                body = struct.pack("<IB", plan_id, index) + pack_point(point)
-                stored = self.trajectory_ack(TRAJ_POINT, self.write_prefix(), body,
+                body = struct.pack("<IH" if wide else "<IB", plan_id, index) + pack_point(point)
+                stored = self.trajectory_ack(TRAJ_WIDE_POINT if wide else TRAJ_POINT, self.write_prefix(), body,
                                              plan_id, index+1, len(points))
             if stored != checksum:
                 raise ValueError("Complete trajectory upload/hash unconfirmed; no commit")
@@ -257,7 +346,9 @@ class Board:
         rc, stored, total, flags, accepted_plan, checksum = struct.unpack_from("<4B2I", reply, 12)
         if rc:
             raise RPCRejected("trajectory upload", rc)
-        if (stored, total, flags, accepted_plan) != (count, expected, 1, plan_id):
+        stored |= ((flags >> 2) & 3) << 8
+        total |= ((flags >> 4) & 3) << 8
+        if (stored, total, flags & 3, accepted_plan) != (count, expected, 1, plan_id):
             raise ValueError("Stored trajectory identity/count differs; no commit")
         return checksum
 
@@ -431,6 +522,8 @@ def main():
             elif a.action == "idle":
                 b.rpc(7)
             elif a.action == "acknowledge":
+                if not acknowledge_ready(initial):
+                    raise RuntimeError("Original ACK prerequisites absent; no ACK sent")
                 b.rpc(8)
             elif a.action == "drag":
                 if not idle_output_confirmed(initial):

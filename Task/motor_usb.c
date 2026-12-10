@@ -8,6 +8,7 @@
 #include "motor_snapshot.h"
 #include "five_history.h"
 #include "lookaround_store.h"
+#include "lookaround.h"
 #include <string.h>
 #include <math.h>
 
@@ -21,12 +22,12 @@ _Static_assert(FOCUS_PAYLOAD_SIZE<=UINT8_MAX &&
 _Static_assert(MOTOR_USB_MOTION_STATE_LEN+7<=UINT8_MAX &&
                MOTOR_USB_MOTION_STATE_LEN+7<=BSP_USB_TX_CAPACITY &&
                MOTOR_USB_TRAJ_POINT_LEN+7<=255 && /* 256-byte BSP ring, one slot reserved. */
-               FIVE_AXES==5 && FIVE_TRAJECTORY_CAPACITY==32 && sizeof(float)==4,
+               FIVE_AXES==5 && FIVE_TRAJECTORY_CAPACITY==512 && sizeof(float)==4,
                "bundled motion wire dimensions");
 static struct {
     bool initialized, session_valid;
-    uint8_t frame[MOTOR_USB_TRAJ_POINT_LEN+7], used, session[8];
-    uint8_t last_type, last_request[MOTOR_USB_TRAJ_POINT_LEN];
+    uint8_t frame[MOTOR_USB_WIDE_POINT_LEN+7], used, session[8];
+    uint8_t last_type, last_request[MOTOR_USB_WIDE_POINT_LEN];
     uint8_t last_response[MOTOR_USB_MOTION_STATE_LEN];
     uint8_t response[MOTOR_USB_MOTION_STATE_LEN+7], response_length;
     uint32_t epoch, last_byte_ms, last_id, plan_id, start_id, preset_id;
@@ -211,13 +212,15 @@ static void five_request(const uint8_t *r,uint32_t arrived,uint32_t now,uint8_t 
     else if (!scope && !arg && field==248) { rc=BSP_CAN_OK;value=MOTOR_TRAJECTORY_VERSION; }
     else if (!scope && !arg && field==247) { rc=BSP_CAN_OK;value=MOTOR_MOTION_BUNDLE_VERSION; }
     else if (!scope && !arg && field==246) { rc=BSP_CAN_OK;value=MOTOR_LOOKAROUND_VERSION; }
+    else if (!scope && !arg && field==245) { rc=BSP_CAN_OK;value=MOTOR_J3_RECOVERY_VERSION; }
     else if (!arg && ((!scope && field>=36 && field<=39) ||
              (scope>=1 && scope<=5 && (field==40 || field==42)) ||
              (scope>=1 && scope<=FIVE_TRAJECTORY_CAPACITY && field==41))) {
         const FiveTrajectory_Status path=FiveControl_TrajectoryStatus();
         rc=BSP_CAN_OK;
         if (field==36) {
-            value=path.count|path.expected<<8|(uint32_t)path.uploading<<16|(uint32_t)path.active<<17;
+            if (path.count>255 || path.expected>255) { rc=BSP_CAN_INVALID_ARG; }
+            else { value=path.count|path.expected<<8|(uint32_t)path.uploading<<16|(uint32_t)path.active<<17; }
         } else if (field==37) { value=path.start_ms; }
         else if (field==38) { value=path.duration_ms; }
         else if (field==39) { value=path.checksum; }
@@ -308,7 +311,7 @@ static void five_request(const uint8_t *r,uint32_t arrived,uint32_t now,uint8_t 
     } else if (scope>=1 && scope<=5 && field==12) {
         float velocity;memcpy(&velocity,&arg,sizeof velocity);
         link.staged=0;link.speed_joint=0;link.cruise_ramp_ms=0;
-        if (isfinite(velocity) && velocity!=0) {
+        if (isfinite(velocity) && (velocity==0 || fabsf(velocity)>=FIVE_HOST_MIN_SPEED_RAD_S)) {
             link.speed_joint=scope;link.speed_rad_s=velocity;link.staged_at=now;rc=BSP_CAN_OK;
         }
     } else if (!scope && field==14) {
@@ -338,12 +341,14 @@ static void five_request(const uint8_t *r,uint32_t arrived,uint32_t now,uint8_t 
     }
     else if (!scope && field==9 && arg==MOTOR_COLD_SUPPORTED) { rc=FiveControl_ColdStart(); }
     else if (scope==3 && field==11 && arg==MOTOR_J3_READ_SUPPORTED) { rc=FiveControl_ReadLegacyJ3(); }
+    else if (scope==3 && field==43 && arg==MOTOR_J3_RECOVERY_REQUEST) { rc=FiveControl_RecoverLegacyJ3(); }
     reply[1]=(uint8_t)rc; memcpy(reply+4,&value,4);
 }
 
 static uint8_t path_flags(const FiveTrajectory_Status *path)
 {
-    return (path->uploading ? 1U : 0U) | (path->active ? 2U : 0U);
+    return (path->uploading ? 1U : 0U) | (path->active ? 2U : 0U) |
+        (uint8_t)(((path->count>>8)&3U)<<2) | (uint8_t)(((path->expected>>8)&3U)<<4);
 }
 
 static void motion_state(uint8_t *out,const FiveControl_Status *s)
@@ -354,9 +359,10 @@ static void motion_state(uint8_t *out,const FiveControl_Status *s)
     out[16]=s->submitted;out[17]=s->limited;
     out[18]=path_flags(&path);out[19]=(uint8_t)path.count;out[20]=(uint8_t)path.expected;
     out[21]=(uint8_t)path.program.kind;out[22]=(uint8_t)path.program.cycles;
+    out[23]=path.stage;
     put32(out+24,sampled);put32(out+28,s->fault);
     put32(out+32,s->gravity_valid ? sampled-s->gravity_at : UINT32_MAX);
-    put32(out+36,out[18] ? link.plan_id : 0);
+    put32(out+36,(out[18]&3U) ? link.plan_id : 0);
     put32(out+40,path.active ? link.start_id : 0);
     put32(out+44,path.checksum);put32(out+48,path.start_ms);put32(out+52,path.duration_ms);
     for (unsigned i=0;i<FIVE_AXES;++i) {
@@ -367,19 +373,25 @@ static void motion_state(uint8_t *out,const FiveControl_Status *s)
         }
     }
     if (path.active) {
-        for (unsigned i=0;i<path.count;++i) { put32(out+116+4*i,path.knot_ms[i]); }
+        for (unsigned i=0;i<path.count && i<FIVE_TRAJECTORY_RUCKIG_CAPACITY;++i) {
+            put32(out+116+4*i,path.knot_ms[i]);
+        }
     }
 }
 
 static BSP_CAN_Status_t trajectory_write(uint8_t type,const uint8_t *p,uint32_t now)
 {
     const uint32_t id=get32(p+8);
-    if (type==MOTOR_USB_TRAJ_BEGIN || type==MOTOR_USB_TRAJ_PROGRAM) {
+    if (type==MOTOR_USB_TRAJ_BEGIN || type==MOTOR_USB_TRAJ_PROGRAM ||
+        type==MOTOR_USB_TRAJ_WIDE_PROGRAM) {
         if (now-get32(p+12)>500U) { return BSP_CAN_NOT_READY; }
         FiveTrajectory_Program program={0};
-        if (type==MOTOR_USB_TRAJ_PROGRAM) { FiveTrajectory_DecodeProgram(&program,p+17); }
-        const BSP_CAN_Status_t rc=type==MOTOR_USB_TRAJ_PROGRAM ?
-            FiveControl_TrajectoryBeginProgram(p[16],&program) : FiveControl_TrajectoryBegin(p[16]);
+        const bool wide=type==MOTOR_USB_TRAJ_WIDE_PROGRAM;
+        if (type!=MOTOR_USB_TRAJ_BEGIN) { FiveTrajectory_DecodeProgram(&program,p+(wide ? 18:17)); }
+        const unsigned count=wide ? (unsigned)p[16]|(unsigned)p[17]<<8 : p[16];
+        if (wide && program.kind!=FIVE_TRAJECTORY_CSV_RESET) { return BSP_CAN_INVALID_ARG; }
+        const BSP_CAN_Status_t rc=type!=MOTOR_USB_TRAJ_BEGIN ?
+            FiveControl_TrajectoryBeginProgram(count,&program) : FiveControl_TrajectoryBegin(count);
         if (rc==BSP_CAN_OK) {
             link.plan_id=id;link.start_id=0;
             link.staged=0;link.cruise_ramp_ms=0;link.speed_joint=0;
@@ -393,9 +405,13 @@ static BSP_CAN_Status_t trajectory_write(uint8_t type,const uint8_t *p,uint32_t 
         if (type==MOTOR_USB_TRAJ_START) { FiveControl_TrajectoryDiscard(); }
         return BSP_CAN_NOT_READY;
     }
-    if (type==MOTOR_USB_TRAJ_POINT) {
-        if (p[20]!=path.count) { return BSP_CAN_INVALID_ARG; }
-        FiveTrajectory_Point point;FiveTrajectory_DecodePoint(&point,p+21);
+    if (type==MOTOR_USB_TRAJ_POINT || type==MOTOR_USB_TRAJ_WIDE_POINT) {
+        const bool wide=type==MOTOR_USB_TRAJ_WIDE_POINT;
+        const unsigned index=wide ? (unsigned)p[20]|(unsigned)p[21]<<8 : p[20];
+        if (index!=path.count || (wide && path.program.kind!=FIVE_TRAJECTORY_CSV_RESET)) {
+            return BSP_CAN_INVALID_ARG;
+        }
+        FiveTrajectory_Point point;FiveTrajectory_DecodePoint(&point,p+(wide ? 22:21));
         return FiveControl_TrajectoryAppendPoint(&point);
     }
     if (path.count!=path.expected || path.checksum!=get32(p+20)) { return BSP_CAN_INVALID_ARG; }
@@ -409,7 +425,9 @@ static void preset_state(uint8_t *out)
 {
     const LookaroundStore_Status *s=LookaroundStore_StatusNow();
     out[13]=(uint8_t)s->staged_count;out[14]=(uint8_t)s->expected;out[15]=(uint8_t)s->count;
-    put32(out+16,s->flags);put32(out+20,s->sequence);put32(out+24,s->checksum);
+    const uint32_t flags=s->flags|((s->staged_count>>8)&3U)<<8|
+        ((s->expected>>8)&3U)<<10|((s->count>>8)&3U)<<12;
+    put32(out+16,flags);put32(out+20,s->sequence);put32(out+24,s->checksum);
     put32(out+28,s->staged_checksum);put32(out+32,link.preset_id);put32(out+36,s->errors);
 }
 static BSP_CAN_Status_t preset_write(uint8_t type,const uint8_t *p,uint32_t now)
@@ -418,14 +436,22 @@ static BSP_CAN_Status_t preset_write(uint8_t type,const uint8_t *p,uint32_t now)
     if (!s || now-get32(p+12)>500U || FiveControl_LocalTrajectoryOwned() ||
         s->phase==FIVE_MOTION || s->phase==FIVE_POSITION ||
         FiveControl_TrajectoryStatus().uploading) { return BSP_CAN_NOT_READY; }
-    if (type==MOTOR_USB_PRESET_BEGIN || type==MOTOR_USB_PRESET_PROGRAM) {
+    if (type==MOTOR_USB_PRESET_BEGIN || type==MOTOR_USB_PRESET_PROGRAM ||
+        type==MOTOR_USB_PRESET_WIDE_PROGRAM) {
         FiveTrajectory_Program program={0};
-        if (type==MOTOR_USB_PRESET_PROGRAM) { FiveTrajectory_DecodeProgram(&program,p+17); }
-        if (!(type==MOTOR_USB_PRESET_PROGRAM ? LookaroundStore_BeginProgram(p[16],&program) :
-            LookaroundStore_Begin(p[16]))) { return BSP_CAN_NOT_READY; }
+        const bool wide=type==MOTOR_USB_PRESET_WIDE_PROGRAM;
+        if (type!=MOTOR_USB_PRESET_BEGIN) { FiveTrajectory_DecodeProgram(&program,p+(wide ? 18:17)); }
+        const unsigned count=wide ? (unsigned)p[16]|(unsigned)p[17]<<8 : p[16];
+        if (wide && program.kind!=FIVE_TRAJECTORY_CSV_RESET) { return BSP_CAN_INVALID_ARG; }
+        if (!(type!=MOTOR_USB_PRESET_BEGIN ? LookaroundStore_BeginProgram(count,&program) :
+            LookaroundStore_Begin(count))) { return BSP_CAN_NOT_READY; }
         link.preset_id=get32(p+8);return BSP_CAN_OK;
     }
     if (!link.preset_id || link.preset_id!=get32(p+16)) { return BSP_CAN_NOT_READY; }
+    if (type==MOTOR_USB_PRESET_WIDE_POINT) {
+        return LookaroundStore_Append((unsigned)p[20]|(unsigned)p[21]<<8,p+22) ?
+            BSP_CAN_OK : BSP_CAN_INVALID_ARG;
+    }
     return (type==MOTOR_USB_PRESET_POINT ? LookaroundStore_Append(p[20],p+21) :
         LookaroundStore_Save(get32(p+20))) ? BSP_CAN_OK : BSP_CAN_INVALID_ARG;
 }
@@ -445,6 +471,8 @@ static uint8_t request_length(uint8_t type)
     case MOTOR_USB_PRESET_QUERY: return MOTOR_USB_MOTION_QUERY_LEN;
     case MOTOR_USB_PRESET_READ: return MOTOR_USB_PRESET_READ_LEN;
     case MOTOR_USB_TRAJ_PROGRAM: case MOTOR_USB_PRESET_PROGRAM: return MOTOR_USB_PROGRAM_LEN;
+    case MOTOR_USB_TRAJ_WIDE_PROGRAM: case MOTOR_USB_PRESET_WIDE_PROGRAM: return MOTOR_USB_WIDE_PROGRAM_LEN;
+    case MOTOR_USB_TRAJ_WIDE_POINT: case MOTOR_USB_PRESET_WIDE_POINT: return MOTOR_USB_WIDE_POINT_LEN;
     default: return 0;
     }
 }
@@ -471,8 +499,10 @@ static void session_request(uint8_t req,const uint8_t *p,uint32_t now,
     if (req==MOTOR_USB_PRESET_READ) {
         const uint32_t offset=get32(p+12);
         put32(out+16,offset);
-        if (offset>=8192) { *rc=BSP_CAN_INVALID_ARG;return; }
-        const unsigned n=8192-offset>224 ? 224 : 8192-offset;
+        const unsigned size=offset&0x80000000U ? FIVE_LOOKAROUND_LEGACY_BYTES : FIVE_LOOKAROUND_BYTES;
+        const uint32_t at=offset&0x7fffffffU;
+        if (at>=size) { *rc=BSP_CAN_INVALID_ARG;return; }
+        const unsigned n=size-at>224 ? 224 : size-at;
         out[13]=(uint8_t)n;
         *rc=LookaroundStore_Read(offset,out+20,n) ? BSP_CAN_OK : BSP_CAN_BUSY;
         return;
@@ -494,7 +524,8 @@ static void session_request(uint8_t req,const uint8_t *p,uint32_t now,
             *rc=(uint8_t)JointCalibration_SetIMU(rpc[3]!=0,now);
         } else { *rc=BSP_CAN_INVALID_ARG; }
     } else if ((req>=MOTOR_USB_PRESET_BEGIN && req<=MOTOR_USB_PRESET_SAVE) ||
-               req==MOTOR_USB_PRESET_PROGRAM) {
+               req==MOTOR_USB_PRESET_PROGRAM || req==MOTOR_USB_PRESET_WIDE_PROGRAM ||
+               req==MOTOR_USB_PRESET_WIDE_POINT) {
         *rc=(uint8_t)preset_write(req,p,now);preset_state(out);
     } else {
         *rc=(uint8_t)trajectory_write(req,p,now);
@@ -561,11 +592,13 @@ static void request(uint32_t now_ms)
         else if (req==MOTOR_USB_PRESET_READ) {
             type=MOTOR_USB_PRESET_DATA;length=MOTOR_USB_PRESET_DATA_LEN;
         } else if ((req>=MOTOR_USB_PRESET_BEGIN && req<=MOTOR_USB_PRESET_QUERY) ||
-                   req==MOTOR_USB_PRESET_PROGRAM) {
+                   req==MOTOR_USB_PRESET_PROGRAM || req==MOTOR_USB_PRESET_WIDE_PROGRAM ||
+                   req==MOTOR_USB_PRESET_WIDE_POINT) {
             type=req==MOTOR_USB_PRESET_QUERY ? MOTOR_USB_PRESET_STATE : MOTOR_USB_PRESET_ACK;
             length=MOTOR_USB_PRESET_STATE_LEN;
         } else if (req==MOTOR_USB_TRAJ_BEGIN || req==MOTOR_USB_TRAJ_POINT ||
-                   req==MOTOR_USB_TRAJ_PROGRAM) {
+                   req==MOTOR_USB_TRAJ_PROGRAM || req==MOTOR_USB_TRAJ_WIDE_PROGRAM ||
+                   req==MOTOR_USB_TRAJ_WIDE_POINT) {
             type=MOTOR_USB_TRAJ_ACK;length=MOTOR_USB_TRAJ_ACK_LEN;
         } else {
             type=req==MOTOR_USB_TRAJ_START ? MOTOR_USB_TRAJ_RESULT : MOTOR_USB_MOTION_STATE;

@@ -1316,8 +1316,9 @@ class Monitor:
         self.disconnect_button.pack(side="left", padx=3)
         self.export_button = ttk.Button(toolbar, text="导出缓存", command=self.export)
         self.export_button.pack(side="right")
-        self.tuning_button = ttk.Button(toolbar, text="高级设置…", command=self.open_tuning)
-        self.tuning_button.pack(side="right", padx=8)
+        self.tuning_button = ttk.Button(toolbar, text="旧双轴设置…", command=self.open_tuning)
+        if not usb:
+            self.tuning_button.pack(side="right", padx=8)
         self.record_button = ttk.Button(toolbar, text="开始记录 CSV",
                                         command=self.toggle_recording)
         self.record_button.pack(side="right", padx=(0, 3))
@@ -1651,7 +1652,7 @@ class Monitor:
 
     def open_tuning(self):
         if self.is_usb:
-            self.status_var.set("USB已提供主界面三个简单控制；高级参数/零点编辑仍使用原CAN2或USART1入口。")
+            self.status_var.set("USB界面不提供旧双轴参数／零点编辑；五轴关节参考沿用固件统一配置。")
             return
         if self.is_can and self.can_bus != 2:
             self.status_var.set("CAN1 仅查看 J3～J5；高级设置和 J1/J2 操作请接 CAN2。")
@@ -2401,6 +2402,9 @@ def usb_self_test():
             root.withdraw()
             with patch.dict(globals(), scan_serial_ports=lambda: [{"port":"FAKE", "label":"fake"}]):
                 gui = Monitor(root, can=False, usb=True, port="FAKE")
+            assert not gui.tuning_button.winfo_manager(), "Legacy settings leaked into default USB view"
+            gui.open_tuning()
+            assert gui.tuning_panel is None and "旧双轴" in gui.status_var.get()
             gui.worker, gui.samples, gui.events = reader, samples, events
             gui.tick()
             assert len(gui.card_vars) == 5 and gui.control_connected()
@@ -3470,6 +3474,7 @@ def self_test():
             patch.object(CSVRecorder, "start_desktop") as auto_recording:
         can_ui = Monitor(can_root)
         assert can_ui.is_can and can_ui.can_bus == 2
+        assert can_ui.tuning_button.winfo_manager() == "pack"
         assert set(can_ui.card_vars) == set(MOTORS) and len(can_ui.cards.winfo_children()) == 5
         assert can_ui.tuning_panel is None and not can_ui.diagnostics.winfo_manager()
         can_ui.connect()
@@ -3670,7 +3675,8 @@ def main():
                         help="仅 --probe --direct 的每台查询 Hz，10–500，默认 100")
     parser.add_argument("--seconds", type=float, default=5, help="--probe 测试秒数，0.5–60")
     parser.add_argument("--autostart", action="store_true", help="打开界面后开始只读查询")
-    parser.add_argument("--tune", action="store_true", help="同时打开 MCU 参数、行程和保护面板")
+    parser.add_argument("--tune", action="store_true",
+                        help="打开旧CAN2/USART1双轴设置面板；默认USB不提供该入口")
     args = parser.parse_args()
     if not 10 <= args.hz <= 500:
         parser.error("--hz 必须在 10–500 之间")

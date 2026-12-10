@@ -22,7 +22,7 @@ const FiveMIT_Axis g_five_mit_hw[FIVE_AXES] = {
     {0,0, 0,0,.02f, 1.2f,0},
     {0,0, 0,0,.02f, .6f,0}
 };
-/* Active trajectories only: software kp [Nm/rad], kd [Nm*s/rad], total Nm.
+/* Active trajectories only: native MIT kp [Nm/rad], kd [Nm*s/rad], total Nm.
  * User-approved J1/J4 position tuning, 2026-11-24: kp 20->30 and 3->6.
  * Drag and KEY impedance use their own profiles below; their gains stay put.
  * User explicitly doubled all five active total budgets after the J5 .6 rad/s
@@ -30,46 +30,47 @@ const FiveMIT_Axis g_five_mit_hw[FIVE_AXES] = {
  * friction amplitude. That earlier change was active-only; the later shared
  * support/KEY budget relaxation is configured separately above/below.
  * These are commissioning limits, not a validated mechanism rating.
- * MIT actuator gains stay zero and the whole batch is rejected above max_nm. */
+ * Move/Speed/CSV/Ruckig all use these gains, blended over the original entry
+ * ramp; MCU predicts PD for budget admission but does NOT add PD to torque_ff.
+ * max_nm is a predicted total budget, not a hard drive-internal torque clamp.
+ * User requested J2 kd 1.5 -> 3.5 and native actuator PD for active motion.
+ * User corrected the next trial to DAMPING, not stiffness:
+ * J2 kd 3.5 -> 4.5, J4 kd .3 -> .5. Kp remains 30/6 respectively.
+ * The shared-F update below keeps these gains and all effort ceilings. */
 const FiveMIT_Tracking g_five_mit_tracking[FIVE_AXES] = {
-    {30,1,4}, {30,1.5f,10}, {5,.5f,3.6f}, {6,.3f,1.6f}, {10,.5f,.8f}
+    {30,4,4}, {30,4.5f,10}, {8,.5f,3.6f}, {6,.5f,1.6f}, {10,.5f,.8f}
 };
-/* Axis-specific candidate after speed_smooth_validation_01:
- * P [Nm*s/rad], I [Nm/rad]. Keep the improved J2 tune; restore baseline
- * integral on J1/J3/J4 because the uniform half-I tune increased lag.
- * J4 gets more velocity damping; J5 returns to its better first-trial gains.
- * q_ref-q is the velocity-error integral. Only the nonzero-travel cruise
- * axis uses this table, including its timed endpoint hold; other four axes,
- * ordinary Move, manual impedance and pure G retain their existing gains.
- * Keep the original shared effort ceilings; not a hardware-validated tune. */
-const FiveMIT_SpeedPI g_five_speed_pi[FIVE_AXES] = {
-    {1.5f,20}, {2.25f,15}, {.75f,5}, {.6f,3}, {.5f,10}
-};
-/* User-authorized global friction candidate02 deployment, 2026-11-23.
- * Source friction_global_model_02.json SHA256
- * D950FF3F2F803D953889EAFECB1E52510BE575558895E17E22CE6E359F2D8C37.
+/* User requested a GLOBAL shared update from friction_confidence_current.json
+ * SHA 65BBEA06BFB3DA49CE688F0EF5E0CC9263CE49A91BBA4208A72DC94FA78FCB30.
+ * Reference .08 amplitudes J1..J5: .711742707/.494264465/.135466382/
+ * .148765883/.131697517 Nm; this is local-fit reanchoring, not global proof.
+ * Keep original speed exponents/hinges and J2 load coefficients. J2 .494264465
+ * is anchored at software deg [56.040728,1.841552,12.938188,129.562292,15.332533],
+ * not at zero load; its nominal [bend,abs G] anchor is [.304640327,.116064780].
+ * Remove the old ACTIVE-only low-speed override: all existing consumers use
+ * this shared map ONCE, with their existing sign/smoothing/drag fractions.
  * log A = intercept + slope*log(v/.08) + hinge16*max(0,log(v/.16))
  *         + hinge48*max(0,log(v/.48)); total F=A*tanh(v/.02).
- * Replaces the old base/fast/high chain, never adds a second total F.
  * Retain low-speed amplitude freezing at .08; freeze above .8. These are
  * model extrapolation bounds, NOT commanded-speed or motion-admission gates.
- * 2026-11-25 user explicitly requested F on ordinary Move/Ruckig too:
- * all active references use this same map ONCE; zero v_ref stays zero F.
- * Existing partial J1/J2 manual drag, pure G/KEY, PI, drag fractions and
- * budgets stay unchanged. No newly identified coefficients or static kick.
- * Coverage and J1 local tail limitations remain; this is not global acceptance. */
+ * Below .08 is still extrapolation, not identified stiction/static kick.
+ * No new F in pure G/KEY or previously unassisted drag axes; no gain/budget
+ * changes. Global use of local fits is NOT global physical calibration. */
 const FiveMIT_SpeedFriction g_five_speed_friction[FIVE_AXES] = {
-    {-.3529545390540462f,-.1094118938571156f,.256320566976014f,.016621367861598263f},
-    {-.6264370238064128f,-.16367067413011038f,.3254983958136558f,.07914225028485657f},
-    {-2.067608595539022f,0,0,0},
-    {-2.0190656854614013f,-.08758386997159276f,0,0},
-    {-2.006567438632663f,0,0,0}
+    {-.3400388000082471f,-.1094118938571156f,.256320566976014f,.016621367861598263f},
+    {-.6873447735327538f,-.16367067413011038f,.3254983958136558f,.07914225028485657f},
+    {-1.9990317702282998f,0,0,0},
+    {-1.905381462533384f,-.08758386997159276f,0,0},
+    {-2.0272475235850105f,0,0,0}
 };
 const float g_five_speed_friction_range_rad_s[2] = {.08f,.8f};
 const float g_five_speed_friction_knots_rad_s[2] = {.16f,.48f};
-/* Exact collapse of J2's two trained PCs into nominal physical wrench units.
- * Normalizer W*reach=5.308704988371524 Nm; PC centering contributes
- * -.0656988255731292 to its intercept above. No second load offset or G trim. */
+/* Retain J1 ACTIVE smoothing .01; manual drag keeps .02.
+ * Both use the shared amplitude map above, no ACTIVE amplitude override. */
+const float g_five_j1_active_friction_smooth_rad_s = .01f;
+/* Retained J2 nominal-wrench load coefficients from the previous global fit.
+ * The intercept above is reanchored to the measured local-fit pose; these
+ * coefficients and the G model do not change. Not bearing-force truth. */
 const float g_five_speed_friction_j2[2] = {
     -.12727473763230213f,.18466618285566616f
 };
